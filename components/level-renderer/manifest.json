@@ -33,20 +33,20 @@
       "size": 11
     },
     "INSTALL.md": {
-      "sha256": "71c1ee0ce32ec91d892d3a992e055b6e1ee2c2ae4d78aee9fa8524b4f0d1a264",
-      "size": 8085
+      "sha256": "b2db95454c81100e11b20a1928bddad53317a8ceae04bcd6df305b8fa7ade9bc",
+      "size": 7994
     },
     "INSTRUMENTS.md": {
       "sha256": "f606be94e37765763d85697878502af45001fec8138240c44a02ed492be57025",
       "size": 15753
     },
     "PUBLISH.md": {
-      "sha256": "9d9154f9939658fd0b0b3fe5ddcd9a5c7ce63cfc2b060fed31adfb08ee79ef9d",
-      "size": 2321
+      "sha256": "3385166a5353aef9ad2962e36557f73dcf9719b911b2fe91ce312dec5d5a2bf8",
+      "size": 2227
     },
     "README.md": {
-      "sha256": "4df626a9dda1d292fdc06c58e41f178780b5ddf6bf9fbcbda405899fce5b6b40",
-      "size": 10974
+      "sha256": "8f571639c48052c0e9c4b95a138e53f407a82efbbdb987dbe3b34ab33270a80a",
+      "size": 10880
     },
     "SETUP.html": {
       "sha256": "9b65234958dee0891ac279dbb7484085dc5abcee0fc15f6e0b670b84ea2ec345",
@@ -177,8 +177,8 @@
       "size": 18557
     },
     "tests/test_candles.py": {
-      "sha256": "5189ceb2b1bfccf6a9f314a824edd2f9401fba265d74724e6ae9704ea89f0377",
-      "size": 28948
+      "sha256": "99596f0418517cba90f63264e3f8a7cc9d9b969225498626bfb27eef803e4e8c",
+      "size": 28947
     },
     "tests/test_chart_policy.py": {
       "sha256": "4dde01a9f4dabad4d72c923af02c6959a0bc2f7a4e0f39291a086251d054e40c",

@@ -124,6 +124,8 @@ def daily_pnl(mt5, deals, balance):
 def check_daily_budget(start_balance, realized, exposure, requested, *, account=None):
     if not (math.isfinite(exposure) and exposure >= 0 and math.isfinite(requested) and requested > 0):
         raise ValueError('Дневной риск: не подтверждён риск нового входа или открытых позиций')
+    if not math.isfinite(start_balance) or start_balance <= 0 or not math.isfinite(realized):
+        raise ValueError('Дневной риск: не подтверждены баланс или результат')
     fraction = DAILY_LOSS_FRACTION_BY_ACCOUNT.get(str(account), DAILY_LOSS_FRACTION)
     available = start_balance * fraction + realized - exposure
     if requested > available + 1e-8:

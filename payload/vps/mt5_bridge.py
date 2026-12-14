@@ -271,7 +271,7 @@ class Bridge:
         offset = config.get('brokerUtcOffsetSeconds', 0)
         if type(offset) not in (int, float) or not math.isfinite(offset) or abs(offset) > 14*3600:
             raise ValueError('Invalid broker UTC offset')
-        # Migrate only the verified Gerchik summer-clock configuration. Other
+        # Migrate only the verified broker summer-clock configuration. Other
         # brokers and explicitly fixed clocks retain their configured offset.
         self.broker_clock_model = config.get('brokerClockModel',
             'fixed-offset')
@@ -1055,6 +1055,10 @@ class Bridge:
                 return pre_send_refusal(str(error), getattr(error, 'entry_diagnostics', None), claimed=True)
             if expired:
                 return pre_send_refusal('Chunk command expired during final validation', claimed=True, expired=True)
+        if operation == 'place':
+            final_ms = time.time() * 1000
+            if final_ms >= expires or ('closeAtUtc' in payload and final_ms >= float(payload['closeAtUtc'])):
+                return pre_send_refusal('Command expired before native send', claimed=True, expired=True)
         journal_committed = False
         try:
             if guarded_opening:

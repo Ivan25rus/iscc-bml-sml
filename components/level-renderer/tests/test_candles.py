@@ -312,7 +312,7 @@ class WindowTests(unittest.TestCase):
         self.mt5=types.SimpleNamespace(TIMEFRAME_M1=1,TIMEFRAME_M5=5,TIMEFRAME_H1=60,TIMEFRAME_H4=240,
             TIMEFRAME_D1=1440,copy_rates_range=copy)
 
-    def test_gerchik_historical_offset_follows_us_rules_including_european_transition_gaps(self):
+    def test_broker_historical_offset_follows_us_rules_including_european_transition_gaps(self):
         from clock_fixture import NEW_YORK_TZIF_GZIP
         config={'server':'Example-MT5','brokerClockModel':'new-york-plus-hours','brokerClockHours':7,'brokerUtcOffsetSeconds':10800,'candleNewYorkTzif':NEW_YORK_TZIF_GZIP}
         for date,expected in [('2026-01-13',7200),('2026-03-09',10800),('2026-03-16',10800),

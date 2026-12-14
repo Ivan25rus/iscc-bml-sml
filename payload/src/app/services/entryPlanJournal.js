@@ -5,6 +5,23 @@ const isEntryPlan = file => file.endsWith('.entry-plans.json');
 const usesJournalChanges = file => isEntryPlan(file) || /^mt5-command-journal(?:-\d+)?\.json$/.test(path.basename(file));
 const changeFile = file => file + '.changes';
 
+// IDs and tickets are immutable. Keep references so receipt updates remain visible.
+class JournalIndex {
+  constructor(rows) {
+    this.rows=rows;
+    this.count=0;
+    this.byId=new Map();
+    this.byTicket=new Map();
+    for (const row of rows) this.add(row);
+  }
+  add(row) {
+    if (!this.byId.has(row.id)) this.byId.set(row.id,row);
+    if (!this.byTicket.has(row.ticket)) this.byTicket.set(row.ticket,[]);
+    this.byTicket.get(row.ticket).push(row);
+    this.count++;
+  }
+}
+
 function loadEntryPlans(file) {
   const snapshot = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
   if (!Array.isArray(snapshot)) throw Error('Повреждён журнал команд MT5');
@@ -17,13 +34,14 @@ function loadEntryPlans(file) {
   }
   // A complete line is one batch. A crash during append can only tear the final line.
   const validBytes = bytes.lastIndexOf(10) + 1;
-  if (validBytes) {
-    for (const line of bytes.subarray(0, validBytes - 1).toString('utf8').split('\n')) {
-      const batch = JSON.parse(line);
-      if (!Array.isArray(batch) || batch.some(row => typeof row?.id !== 'string' || !row.result))
-        throw Error('Повреждён журнал команд MT5');
-      for (const row of batch) records.set(row.id, row);
-    }
+  // Decode one durable batch at a time, keeping only the latest row per ID.
+  for (let start=0; start<validBytes;) {
+    const end=bytes.indexOf(10,start);
+    const batch = JSON.parse(bytes.toString('utf8',start,end));
+    if (!Array.isArray(batch) || batch.some(row => typeof row?.id !== 'string' || !row.result))
+      throw Error('Повреждён журнал команд MT5');
+    for (const row of batch) records.set(row.id, row);
+    start=end+1;
   }
   return {records, validBytes, size:bytes.length};
 }
@@ -54,4 +72,4 @@ function appendEntryPlansSync(file, changes) {
   appendEntryPlanBatch(file, loadEntryPlans(file), changeBatch(changes));
 }
 
-module.exports = {isEntryPlan, usesJournalChanges, changeFile, loadEntryPlans, changeBatch, appendEntryPlanBatch, appendEntryPlansSync};
+module.exports = {JournalIndex, isEntryPlan, usesJournalChanges, changeFile, loadEntryPlans, changeBatch, appendEntryPlanBatch, appendEntryPlansSync};

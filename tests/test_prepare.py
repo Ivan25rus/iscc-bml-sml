@@ -25,7 +25,7 @@ class PreparationTests(unittest.TestCase):
                       'reference/renderer-functions.js.txt':b'merge reference\n'}
         for names in prepare.ROOTS.values():
             for name in names:self.files['payload/src/app/services/'+name]=b'// dependency fixture\n'
-        for name in ['mt5-vps/client.js','mt5-vps/buildInfo.js','levelOrder/config/level-order-settings-descriptor.json']:
+        for name in ['mt5-vps/client.js','mt5-vps/buildInfo.js','mt5-vps/tunnelRecovery.js','levelOrder/config/level-order-settings-descriptor.json']:
             self.files['payload/src/app/services/'+name]=b'// fixture\n'
         self.files['payload/src/app/services/levelOrder/chunkAdmission.js']=b"require('./marketZone');\n"
         for name,data in self.files.items():

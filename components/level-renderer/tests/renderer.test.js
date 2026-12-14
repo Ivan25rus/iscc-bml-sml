@@ -220,7 +220,7 @@ test('missing old candle history uses a bounded separate query and a refresh req
   const snapshots=[],anchor={symbol:'CAPITALCOM:NAS100',interval:'D1',time:1789336800};let fixture;
   fixture=readerHarness({anchors:()=>[anchor],acceptSnapshot:value=>snapshots.push(value),
     run:async(_url,expression)=>{
-      if(expression.includes('readCandleHistory')){fixture.reader.refresh();return {symbol:anchor.symbol,interval:'D1',bars:[[anchor.time,100,90]],windows:[[anchor.time,anchor.time+86400]]};}
+      if(expression.includes('readCandleHistory')){fixture.reader.refresh();return {series:{symbol:anchor.symbol,interval:'D1',bars:[[anchor.time,100,90]],windows:[[anchor.time,anchor.time+86400]]}};}
       return {sources:[],series:[],token:'one:1'};
     }});
   try{await fixture.next();assert.equal(snapshots.length,2);assert.equal(snapshots[1].series[0].interval,'D1');
@@ -258,10 +258,33 @@ test('fast rereads one configured tab per layout and preserve full inventory cad
     assert.ok(fastReads.every(read => read.url.endsWith('/second') && read.timeout === 1000
       && read.expression.includes('"sourceOnly":true')));
     assert.deepEqual(fixture.snapshots.at(-1), { sources: [], series: [], inventory: { scope: 'work' }, sourceOnly: true });
-    assert.equal(inventories.length, 0);
+    // Both tabs were reconciled once during discovery. Fast reads never delete.
+    assert.deepEqual(inventories, [inventory]);
     await fixture.next();
     assert.equal(discoveries, 2);
     assert.equal(inventories.length, 3);
+  } finally { fixture.reader.stop(); }
+});
+
+test('duplicate tabs retain both sets of drawings and an unread tab prevents deletion', async () => {
+  const inventories = [];
+  let missing = false;
+  const fixture = readerHarness({
+    getTargets: async () => [target('left', 'work'), target('right', 'work')],
+    acceptInventory: value => inventories.push(value),
+    run: async url => {
+      const id = url.split('/').pop();
+      if (missing && id === 'right') return null;
+      return { sources: [], series: [], token: id, inventory: { scope: 'work', complete: true,
+        symbols: [{ symbol: 'SYNTH:INDEX', ids: [id], complete: true }] } };
+    }
+  });
+  try {
+    await fixture.next();
+    assert.deepEqual(inventories[0].symbols[0].ids, ['left', 'right']);
+    missing = true;
+    await fixture.next();
+    assert.equal(inventories[1].complete, false);
   } finally { fixture.reader.stop(); }
 });
 

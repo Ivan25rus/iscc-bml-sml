@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 from collections import deque
 from types import SimpleNamespace
 from broker_opening_evidence import opening_order_evidence
+from async_parent_close import pending_fill_hints, ready_protocol, terminal_folder
 
 RULE_ACTIVE_INTERVAL = .05
 RULE_IDLE_INTERVAL = .1
@@ -180,6 +181,7 @@ class LedgerCheckpoint:
         self.startup_attempts = 0
         self.priority = 'inactive'
         self.last = None
+        self.windows = (None, None)
         self.error = None
         self.completed_changes = -1
         self.automatic_pages = self.DEFAULT_AUTOMATIC_PAGES
@@ -217,8 +219,13 @@ class LedgerCheckpoint:
         started = time.perf_counter()
         # PASSIVE does not wait for readers or a writer. This connection never
         # acquires Bridge.lock or performs MT5 calls.
-        busy, frames, copied = connection.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
-        self.last = dict(checkedAt=time.time()*1000, elapsedMs=round((time.perf_counter()-started)*1000, 3),
+        self.windows = ((started, None), self.windows[1])
+        try:
+            busy, frames, copied = connection.execute('PRAGMA wal_checkpoint(PASSIVE)').fetchone()
+        finally:
+            finished = time.perf_counter()
+            self.windows = (None, (started, finished))
+        self.last = dict(checkedAt=time.time()*1000, elapsedMs=round((finished-started)*1000, 3),
                          busy=busy, frames=frames, checkpointedFrames=copied)
         self.error = None
         if not busy and frames == copied:
@@ -263,6 +270,18 @@ class LedgerCheckpoint:
                     priority=self.priority, startupAttempts=self.startup_attempts,
                     last=self.last, error=self.error)
 
+    def commit_sample(self, started, finished, cpu_elapsed=None):
+        overlap = 0.
+        for window in self.windows:
+            if window is not None:
+                first, last = window
+                overlap += max(0., min(finished, last if last is not None else finished)-max(started, first))
+        sample = dict(ledgerCheckpointOverlapMs=round(overlap*1000, 3),
+                      ledgerAutoCheckpointPages=self.automatic_pages)
+        if cpu_elapsed is not None:
+            sample['ledgerCommitWaitMs'] = round(max(0., (finished-started)-cpu_elapsed)*1000, 3)
+        return sample
+
 
 class Bridge:
     def __init__(self, mt5, config, database):
@@ -271,7 +290,7 @@ class Bridge:
         offset = config.get('brokerUtcOffsetSeconds', 0)
         if type(offset) not in (int, float) or not math.isfinite(offset) or abs(offset) > 14*3600:
             raise ValueError('Invalid broker UTC offset')
-        # Migrate only the verified broker summer-clock configuration. Other
+        # Migrate only the verified Broker summer-clock configuration. Other
         # brokers and explicitly fixed clocks retain their configured offset.
         self.broker_clock_model = config.get('brokerClockModel',
             'fixed-offset')
@@ -294,6 +313,7 @@ class Bridge:
         self.quote_freshness = {}
         self.entry_quote_samples = {}
         self.last_terminal_info = None
+        self.seen_pending_fill_hints = {}
         self.group_lock = threading.RLock()
         self.group_executor = None
         self.preparation_benchmark_file=pathlib.Path(database).resolve().parent/'preparation-benchmark.json'
@@ -437,6 +457,10 @@ class Bridge:
                 benchmark=json.loads(self.preparation_benchmark_file.read_text(encoding='utf-8'))
         except (OSError,ValueError): pass
         publisher=getattr(self,'quote_publisher',None)
+        data_path = getattr(terminal, 'data_path', None)
+        account, server = self.config['account'], self.config['server']
+        terminal_protocol = ready_protocol(terminal_folder(data_path, account), account, server) if data_path else None
+        async_close_ready = self.config.get('entryAsyncClose', True) is True and terminal_protocol is not None
         return self.envelope(build=self.runtime_build, resources=resources, preparationBenchmark=benchmark, readTimings=self.read_timings.snapshot(),
             entryDiagnosticLog=self.entry_diagnostics.snapshot(),
             ledgerCheckpoint=self.ledger_checkpoint.snapshot(),
@@ -446,7 +470,8 @@ class Bridge:
             'averageWorkMsPerFrame': round(self.quote_work/max(self.frames, 1)*1000, 2),
             'averageBytesPerSecond': round(self.frame_bytes/uptime),
             'intervalMs': round(self.quote_interval()*1000)},
-            brokerPingMicroseconds=getattr(terminal, 'ping_last', None))
+            brokerPingMicroseconds=getattr(terminal, 'ping_last', None), asyncParentCloseReady=async_close_ready,
+            nativePendingFillHintReady=terminal_protocol == 2)
 
     def account(self, timing=None):
         account = measured(timing, 'accountInfoMs', self.read_timings.call, 'accountInfo', self.mt5.account_info)
@@ -567,15 +592,19 @@ class Bridge:
                         limit_view = (exact_limit, view)
                     except (OSError, RuntimeError, ValueError):
                         pass  # Fall back to the regular exact read.
-            if pending_limits:
+            data_path = getattr(self.last_terminal_info, 'data_path', None)
+            if pending_limits and data_path:
+                changes = pending_fill_hints(terminal_folder(data_path, account.login), account.login, account.server,
+                    symbol, (ticket for ticket, _ in pending_limits), self.seen_pending_fill_hints)
+            probes = [(ticket, volume) for ticket, volume in pending_limits if volume is not None and ticket not in changes]
+            if probes:
                 try:
-                    selected = {'ticket': int(pending_limits[0][0])} if len(pending_limits) == 1 else {'symbol': symbol}
+                    selected = {'ticket': int(probes[0][0])} if len(probes) == 1 else {'symbol': symbol}
                     orders = self.read_timings.call('ordersRead', self.mt5.orders_get, **selected)
                     if orders is not None:
                         remaining = {str(row.ticket): row.volume_current for row in orders if row.symbol == symbol}
                         # An absent or smaller order is only a reason to read exact proof.
-                        changes = [ticket for ticket, volume in pending_limits
-                                   if ticket not in remaining or remaining[ticket] < volume-1e-8]
+                        changes.extend(ticket for ticket, volume in probes if ticket not in remaining or remaining[ticket] < volume-1e-8)
                 except (OSError, RuntimeError, ValueError):
                     pass  # Keep the regular exact order poll available.
         finally:self.entry_read_context.account=previous
@@ -804,9 +833,17 @@ class Bridge:
 
     @serialized
     def daily_entry_risk(self):
+        from chunk_entry import balance_risk_capital
         from new_york_trade_limits import daily_pnl, risk_day_start
 
         account = self.account()
+        credit = None
+        if self._risk_includes_credit(account):
+            try:
+                _, funding = balance_risk_capital(account, include_credit=True)
+            except ValueError as error:
+                raise ValueError('Дневной риск: не подтверждены баланс и кредит MT5') from error
+            credit = funding['credit']
         now = time.time()
         window_start = risk_day_start(now, new_york_zone())
         offset = abs(self.broker_utc_offset_seconds) + 3600
@@ -814,8 +851,10 @@ class Bridge:
                                        math.floor(window_start - offset), math.ceil(now + offset))
         if deals is None:
             raise ValueError('Дневной риск: история MT5 недоступна')
-        start_balance, realized = daily_pnl(self.mt5,
-            (deal for deal in deals if window_start <= self.tick_utc_seconds(deal) <= now), account.balance)
+        dated = [(self.tick_utc_seconds(deal), deal) for deal in deals]
+        day = daily_pnl(self.mt5, (deal for stamp, deal in dated if window_start <= stamp <= now),
+                        account.balance, credit=credit)
+        start_balance, realized, peak_profit = day[:3]
         positions = self.mt5.positions_get()
         orders = self.mt5.orders_get()
         if positions is None or orders is None:
@@ -824,10 +863,15 @@ class Bridge:
                 getattr(self.mt5, 'ORDER_TYPE_BUY_STOP_LIMIT', 6)}
         exposure = [self._opening_loss(row.symbol, row.type in buys, row.volume, row.price_open, row.sl) for row in positions]
         exposure.extend(self._opening_loss(row.symbol, row.type in buys, row.volume_current, row.price_open, row.sl) for row in orders)
-        if self.account().balance != account.balance:
+        current = self.account()
+        if current.balance != account.balance:
             raise ValueError('Дневной риск: баланс изменился при проверке, повторите вход')
+        if credit is not None and getattr(current, 'credit', None) != credit:
+            raise ValueError('Дневной риск: кредит изменился при проверке, повторите вход')
         return dict(account=str(account.login), server=account.server, balance=account.balance, capturedAt=now,
-                    windowStart=window_start, startBalance=start_balance, realized=realized, exposure=math.fsum(exposure))
+                    windowStart=window_start, startBalance=start_balance, realized=realized,
+                    peakProfit=peak_profit, exposure=math.fsum(exposure),
+                    **({'credit': credit} if credit is not None else {}))
 
     def _opening_loss(self, symbol, buy, volume, price, stop):
         if not stop or stop <= 0:
@@ -849,10 +893,11 @@ class Bridge:
         captured_at = snapshot['capturedAt']
         if (snapshot['account'] != str(account.login) or snapshot['server'] != account.server
                 or snapshot['balance'] != account.balance or not 0 <= now - captured_at <= 2
+                or ('credit' in snapshot and snapshot['credit'] != getattr(account, 'credit', None))
                 or snapshot.get('windowStart') != risk_day_start(now, new_york_zone())):
             raise ValueError('Дневной риск: состояние счёта или торговый день изменились, повторите вход')
         check_daily_budget(snapshot['startBalance'], snapshot['realized'], snapshot['exposure'] + reserved,
-                           requested, account=account.login)
+                           requested, account=account.login, peak_profit=snapshot.get('peakProfit'))
 
     @serialized
     def check_opening(self, payload, requested_risk=None, daily_budget=None):
@@ -949,6 +994,8 @@ class Bridge:
                 status['retryableConnection'] = True
             if details is not None:
                 status['entryDiagnostics'] = details
+            if 'finalGuard' in timing:
+                status['timings'] = {'server': dict(timing)}
             # A lost IPC reply must still leave proof that this exact guarded
             # command never reached order_send. Early refusals have no exit rule.
             if claimed or guarded_opening:
@@ -1033,18 +1080,21 @@ class Bridge:
             self.db.rollback()
             raise
         committed_at = time.perf_counter()
+        commit_cpu_elapsed = time.thread_time()-commit_cpu_started
         timing['ledgerCommitMs'] = round((committed_at-commit_started)*1000, 2)
-        timing['ledgerCommitCpuMs'] = round((time.thread_time()-commit_cpu_started)*1000, 2)
-        timing['ledgerAutoCheckpointPages'] = self.ledger_checkpoint.automatic_pages
+        timing['ledgerCommitCpuMs'] = round(commit_cpu_elapsed*1000, 2)
+        timing.update(self.ledger_checkpoint.commit_sample(commit_started, committed_at, commit_cpu_elapsed))
         timing['ledgerBeforeMs'] = round((committed_at-ledger_started)*1000, 2)
         if time.time()*1000 >= expires:
             return pre_send_refusal('Command expired before broker submission', claimed=True, expired=True)
         if guarded_opening:
+            final_guard = timing['finalGuard'] = {}
             try:
                 # Read broker-terminal data after the durable intent,
                 # immediately before sending. Never reuse an earlier quote here.
-                quote_at = self.guard_chunk_request(payload, request)
-                self.account()
+                quote_at = measured(final_guard, 'priceAndRiskMs', self.guard_chunk_request,
+                                    payload, request, final_guard)
+                measured(final_guard, 'identityMs', self.account, final_guard)
                 now=time.time()*1000
                 expired = now >= expires or ('closeAtUtc' in payload and now >= float(payload['closeAtUtc']))
                 if not expired and not -.25 <= now/1000 - quote_at <= 1:
@@ -1077,7 +1127,8 @@ class Bridge:
                 raise
             else:
                 self.entry_diagnostics.finish(diagnostic,retcode=getattr(result,'retcode',None),
-                    **{key:timing[key] for key in ('ledgerBeforeMs','ledgerInsertMs','ledgerCommitMs')})
+                    **{key:timing[key] for key in ('ledgerBeforeMs','ledgerInsertMs','ledgerCommitMs',
+                        'ledgerCommitWaitMs','ledgerCheckpointOverlapMs','ledgerAutoCheckpointPages')})
             timing['mt5ReturnedAt'] = time.time()*1000
             timing['mt5Ms'] = round((time.perf_counter()-mt5_started)*1000, 2)
             if result is None:
@@ -1724,17 +1775,82 @@ class Bridge:
             quote=dict(bid=tick.bid, ask=tick.ask, price=(tick.bid+tick.ask)/2, tickSize=size,
                        utcTime=self.tick_utc_seconds(tick)), metadata=dict(tickSize=size))
 
-    def minute_bars(self, symbol, count=10):
-        """Bounded M1 Bid history on the separate read-only chart client."""
+    def _ask_minute_rows(self, symbol, count, previous):
+        # Use the terminal's native clock for the query, then normalize each
+        # occupied minute using the same clock model as the live quotes.
+        latest = self.mt5.symbol_info_tick(symbol)
+        if latest is None:
+            raise ValueError('MT5 Ask tick history is unavailable')
+        utc = self.tick_utc_seconds(latest)
+        if not math.isfinite(utc) or not 0 < utc <= time.time()+1:
+            raise ValueError('Invalid MT5 Ask tick time')
+        last_native_second = int(latest.time_msc)//1000 if latest.time_msc else int(latest.time)
+        last_native_minute = last_native_second//60*60
+        last_minute = int(utc)//60*60
+        first_minute = last_minute-(count-1)*60
+        read_from = first_minute
+        retained = []
+        if previous and previous['bars'] and previous['lastTickAt'] <= round(utc*1000):
+            # Re-read the previously unfinished bar. Cache only the preceding
+            # bars so all ticks at the minute boundary are accounted for.
+            read_from = max(first_minute, previous['bars'][-1][0])
+            retained = [row for row in previous['bars'] if first_minute <= row[0] < read_from]
+        native_from = last_native_minute + read_from-last_minute
+        # Account for the endpoint second's fractional ticks while keeping
+        # this snapshot bounded by the terminal's observed quote time.
+        end_native_ms = (last_native_second+1)*1000
+        ticks = self.mt5.copy_ticks_range(symbol, native_from, last_native_second+1, self.mt5.COPY_TICKS_INFO)
+        if ticks is None:
+            raise ValueError('MT5 Ask tick history is unavailable')
+        rows = []
+        native_minute = None
+        last_tick_at = 0
+        last_native_ms = native_from*1000
+        for tick in ticks:
+            stamp_ms = int(tick['time_msc']) or int(tick['time'])*1000
+            if stamp_ms >= end_native_ms:
+                break
+            if stamp_ms < last_native_ms:
+                raise ValueError('Invalid MT5 Ask tick history')
+            last_native_ms = stamp_ms
+            ask = float(tick['ask'])
+            if not math.isfinite(ask) or ask <= 0:
+                continue
+            minute = stamp_ms//60000*60
+            if minute != native_minute:
+                start = self.tick_utc_seconds(SimpleNamespace(time=minute))
+                if not read_from <= start <= last_minute or start % 60 or (rows and start <= rows[-1][0]):
+                    raise ValueError('Invalid MT5 Ask minute history')
+                rows.append([int(start), ask, ask, ask, ask])
+                native_minute = minute
+            bar = rows[-1]
+            bar[2] = max(bar[2], ask)
+            bar[3] = min(bar[3], ask)
+            bar[4] = ask
+            last_tick_at = bar[0]*1000+stamp_ms%60000
+        if not rows:
+            raise ValueError('MT5 returned no valid Ask ticks for the minute chart')
+        return retained+rows, last_tick_at
+
+    def minute_bars(self, symbol, count=10, basis='bid'):
+        """Bounded M1 chart history on the separate read-only client."""
         if symbol not in self.config['symbols']:raise ValueError('Minute chart symbol is not configured')
         if type(count) is not int or count not in (10,30):raise ValueError('Invalid minute chart window')
+        if basis not in ('bid','ask'):raise ValueError('Invalid minute chart price basis')
         account=self.account()
         minute=int(time.time()//60)
         cache=getattr(self,'minute_bar_cache',{})
-        key=(symbol,count)
-        if key in cache and cache[key][0]==minute:return copy.deepcopy(cache[key][1])
+        key=(symbol,count,basis)
+        cached_minute, previous=cache.get(key, (None, None))
+        if cached_minute==minute:return copy.deepcopy(previous)
         from candle_levels import available_symbol
         available_symbol(self.mt5,symbol,select=True)
+        if basis=='ask':
+            rows, last_tick_at=self._ask_minute_rows(symbol,count,previous)
+            result=dict(account=account.login,server=account.server,symbol=symbol,timeframe='M1',basis=basis,
+                        capturedAt=int(time.time()*1000),lastTickAt=last_tick_at,bars=rows)
+            cache[key]=(minute,result);self.minute_bar_cache=cache
+            return copy.deepcopy(result)
         rates=self.mt5.copy_rates_from_pos(symbol,self.mt5.TIMEFRAME_M1,0,count)
         if rates is None:raise ValueError('MT5 minute history is unavailable')
         rows=[]
@@ -1755,7 +1871,8 @@ class Bridge:
     def _capabilities(self):
         # Entry receipts also carry this full list: clients replace their
         # connection capability cache when an authenticated reply includes it.
-        from chunk_entry import GOLD_PRIMARY_PER_ORDER_CAPABILITY, gold_primary_order_limit
+        from chunk_entry import (GOLD_PRIMARY_PER_ORDER_CAPABILITY, GOLD_PRIMARY_SINGLE_ORDER_CAPABILITY,
+                                 gold_primary_order_limit, gold_primary_single_order)
         gold_per_order = (getattr(self,'isolated_entries',False) and 'XAUUSD' in self.config.get('symbols', ())
                           and gold_primary_order_limit(self.config.get('account'), 'XAUUSD') is not None)
         return ['place','cancel','close','partial-close','modify','schedule-close','cancel-close','quote-stream','adaptive-quotes','timings','diagnostics','mirror-accounts','management-snapshot','linked-worker-recovery','scaled-accounts','percentage-close','time-exit','opening-history','group-admission','prepared-group-workers','latest-quote-publisher','batched-management-reads','chunked-breakout','market-zone-entry','market-zone-entry-stop','market-offset-entry','market-side-zone-entry','candle-levels','candle-levels-color','candle-levels-window','candle-levels-mappings',
@@ -1764,12 +1881,14 @@ class Bridge:
                 'parallel-account-entry-v3','entry-progress-fast-read-v1',
                 'independent-account-lanes-v4','entry-events-v1','entry-account-continue-v1','entry-stop-priority-v1',
                 'entry-control-recovery-v1','entry-stop-receipt-read-v1','entry-intent-delivery-v1','entry-status-order-v1','entry-exact-parent-close-v1','entry-account-controls-v1','entry-parent-partial-close-v1',
-                *(['entry-exact-parent-protection-v1','minute-chart-bars-v1','entry-parent-partial-take-v1'] if getattr(self,'isolated_entries',False) else []),
+                *(['entry-exact-parent-protection-v1','minute-chart-bars-v1','minute-chart-ask-v1','entry-parent-partial-take-v1'] if getattr(self,'isolated_entries',False) else []),
                 *(['position-presence-v1'] if callable(getattr(self, 'position_presence_accounts', None)) else []),
                 *(['independent-account-engines-v5','entry-initial-sizing-only-v1','management-active-v1','entry-balance-risk-v1','entry-primary-balance-risk-v1','entry-account-chunk-percent-v1','entry-account-zone-v1','entry-followers-only-v1','entry-separate-lt-v1'] if getattr(self,'isolated_entries',False) else []),
                 *(['entry-account-start-v1'] if getattr(self,'isolated_entries',False) and not self.config.get('entryRiskLimitUsd') else []),
                 *(['entry-market-first-v1'] if getattr(self,'isolated_entries',False) and self.config.get('entryMarketFirst') is True else []),
                 *([GOLD_PRIMARY_PER_ORDER_CAPABILITY] if gold_per_order else []),
+                *([GOLD_PRIMARY_SINGLE_ORDER_CAPABILITY] if getattr(self,'isolated_entries',False) and 'XAUUSD' in self.config.get('symbols', ())
+                   and gold_primary_single_order(self.config.get('account'), 'XAUUSD') else []),
                 *(['entry-gold-v1'] if getattr(self,'isolated_entries',False) and 'XAUUSD' in self.config.get('symbols', ()) else []),
                 *(['new-york-trade-limits-v1'] if getattr(getattr(self,'chunk_entries',None),'trade_limits',None) else []),
                 *ENTRY_PROTOCOL_CAPABILITIES] + (['lt-level-sync-v1'] if getattr(self,'lt_level_sync',None) else []) + (['account-enrollment','mt4-preparation'] if getattr(self,'account_registry',None) else []) + (['chart-recorder-v1'] if getattr(self,'chart_recorder',None) else []) + (['tradehub-roles-v1'] if getattr(self,'tradehub_roles',None) else [])
@@ -2370,13 +2489,13 @@ class Bridge:
             raise ValueError('Invalid chunk price boundary')
         return anchor, gap, risk_price
 
-    def guard_chunk_request(self, payload, request):
+    def guard_chunk_request(self, payload, request, timing=None):
         """Fresh terminal-side guard; a market fill itself can still slip."""
         anchor, gap, risk_price = self.validate_chunk_guard(payload)
         guard = payload['entryGuard']
         pending = payload['type'] == 'limit'
-        info=self.mt5.symbol_info(request['symbol'])
-        tick=self.mt5.symbol_info_tick(request['symbol'])
+        info=measured(timing, 'symbolInfoMs', self.mt5.symbol_info, request['symbol'])
+        tick=measured(timing, 'quoteMs', self.mt5.symbol_info_tick, request['symbol'])
         captured_at = time.time()*1000
         if not info or not tick: raise ValueError('No fresh chunk quote')
         tick_at = self.tick_utc_seconds(tick)
@@ -2450,7 +2569,8 @@ class Bridge:
         if 'stopDistance' in guard:
             distance, budget = (float(guard[key]) for key in ('stopDistance','riskBudget'))
             tick_size = float(info.trade_tick_size)
-            point_value = self.mt5.order_calc_profit(self.mt5.ORDER_TYPE_BUY, request['symbol'], 1., price, price + 1.)
+            point_value = measured(timing, 'pointValueMs', self.mt5.order_calc_profit,
+                                   self.mt5.ORDER_TYPE_BUY, request['symbol'], 1., price, price + 1.)
             if point_value is None:
                 raise ValueError('Cannot confirm USD value of the entry stop')
             point_value = float(point_value)
@@ -2475,7 +2595,8 @@ class Bridge:
                 stop, budget = float(fixed['sl']), float(fixed['riskBudget'])
                 if not math.isfinite(stop) or stop <= 0 or not math.isfinite(budget) or budget <= 0:
                     raise ValueError('Invalid fixed hybrid stop or risk')
-                profit = self.mt5.order_calc_profit(self.mt5.ORDER_TYPE_BUY if buy else self.mt5.ORDER_TYPE_SELL,
+                profit = measured(timing, 'fixedStopRiskMs', self.mt5.order_calc_profit,
+                    self.mt5.ORDER_TYPE_BUY if buy else self.mt5.ORDER_TYPE_SELL,
                     request['symbol'], request['volume'], price, stop)
                 if profit is None or not math.isfinite(float(profit)) or max(0., -float(profit)) > budget+1e-8:
                     raise ValueError('Fixed hybrid stop exceeds remaining risk')
@@ -2500,7 +2621,7 @@ class Bridge:
         if not isinstance(previous,list) or len(previous)>200:
             raise ValueError('Invalid previous chunk positions')
         if previous:
-            current=self.mt5.positions_get(symbol=request['symbol'])
+            current=measured(timing, 'priorPositionsMs', lambda: self.mt5.positions_get(symbol=request['symbol']))
             if current is None: raise ValueError('Cannot confirm previous chunk positions')
             current={str(row.ticket):row for row in current}
             for expected in previous:
@@ -2841,8 +2962,18 @@ class Bridge:
                     or 'stopDistance' not in payload
                     or 'tp' in payload):
                 raise ValueError('Invalid weighted entry stop policy')
-            if final_risk > budget + 1e-8 or not weighted and initial_risk > budget + 1e-8:
+            if final_risk > budget + 1e-8:
                 raise ValueError('Common stop exceeds the reserved risk budget')
+            if not weighted and initial_risk > budget + 1e-8:
+                # An explicit parent stop can bring an already open position
+                # back within budget after slippage, provided no leg widens
+                # and the operation reserves no further opening volume.
+                repair = (identifier.startswith('parent-protection:') and ('sl' in payload or 'breakeven' in payload)
+                          and float(payload.get('remainingVolume', 0.)) == 0.
+                          and all(direction*(stop-row.sl) >= -1e-8 for row in positions)
+                          and all(after <= before + 1e-8 for before, after in losses.values()))
+                if not repair:
+                    raise ValueError('Common stop exceeds the reserved risk budget')
             base.update(averagePrice=average, sl=stop, riskUsed=final_risk, filledVolume=volume,
                         projectedRisk=final_risk+future_risk,
                         positions=[dict(ticket=str(row.ticket), volume=row.volume, fillPrice=row.price_open,
@@ -3254,14 +3385,19 @@ class Bridge:
                 raise ValueError('Chunk entry requires a hedging account on every participating terminal')
             if getattr(account, 'trade_allowed', True) is False or getattr(account, 'trade_expert', True) is False:
                 raise ValueError('Account does not permit algorithmic trading')
-        return self._entry_management_for(watch,account)
+        state = self._entry_management_for(watch, account)
+        if close_preflight:
+            folder = self._entry_close_hint_folder()
+            if folder:
+                state['closeHintFolder'] = folder
+        return state
 
     @serialized
     def entry_close_batch(self, identifier, payloads):
         from async_parent_close import MAX_TICKETS, publish, ready_folder
         from chunk_entry import native_parent_close_id
 
-        if self.config.get('entryAsyncClose') is not True:
+        if self.config.get('entryAsyncClose', True) is not True:
             return dict(available=False)
         if not isinstance(payloads, list) or not 2 <= len(payloads) <= MAX_TICKETS:
             raise ValueError('Invalid full-close batch size')
@@ -3270,7 +3406,8 @@ class Bridge:
                 or not account.trade_allowed or not account.trade_expert):
             raise ValueError('Account does not permit asynchronous full close')
         terminal = self.last_terminal_info
-        folder = ready_folder(terminal.data_path, account.login, account.server) if terminal else None
+        data_path = getattr(terminal, 'data_path', None)
+        folder = ready_folder(data_path, account.login, account.server) if data_path else None
         if folder is None:
             return dict(available=False)
         batch = hashlib.sha256(identifier.encode()).hexdigest()
@@ -3292,12 +3429,18 @@ class Bridge:
         expires = min(payload['expiresAt'] for payload in payloads)
         if not 0 < expires-time.time()*1000 <= 3000:
             raise ValueError('Async close command expired')
+        ledger_started = time.perf_counter()
+        cpu_started = time.thread_time()
         with self.db:
             self.db.executemany('INSERT INTO requests VALUES (?,?,?)', intents)
             self.db.executemany('INSERT INTO request_targets VALUES (?,?,?)',
                 ((row['id'],row['ticket'],row['symbol']) for row in payloads))
+        committed_at = time.perf_counter()
+        cpu_elapsed = time.thread_time()-cpu_started
+        ledger_elapsed = round((committed_at-ledger_started)*1000, 3)
+        ledger_timing = self.ledger_checkpoint.commit_sample(ledger_started, committed_at, cpu_elapsed)
         publish(folder, batch, account.login, account.server, expires, requests)
-        return dict(available=True, batch=batch, location=str(folder))
+        return dict(available=True, batch=batch, location=str(folder), ledgerBeforeMs=ledger_elapsed, ledgerTiming=ledger_timing)
 
     @serialized
     def entry_close_batch_finish(self, batch, payloads):
@@ -3327,6 +3470,45 @@ class Bridge:
                     self.db.execute('UPDATE requests SET result=? WHERE id=?', (json.dumps(saved[ticket]),payload['id']))
             (folder / (batch + '.reply')).unlink(missing_ok=True)
         return dict(account=account.login, server=account.server, results=saved)
+
+    def _entry_close_hint_folder(self):
+        account, server = str(self.config['account']), self.config['server']
+        data_path = getattr(self.last_terminal_info, 'data_path', None)
+        if data_path:
+            folder = terminal_folder(data_path, account)
+            if ready_protocol(folder, account, server) == 2:
+                return str(folder)
+        return None
+
+    @serialized
+    def entry_close_prices(self, symbol, side, targets):
+        """Read the execution prices of specific closing orders, never the current quote."""
+        account = self._entry_read_account()
+        if (symbol not in self.config['symbols'] or side not in ('buy', 'sell') or not 1 <= len(targets) <= 200
+                or len({order for order, _, _ in targets}) != len(targets)):
+            raise ValueError('Invalid close history scope')
+        expected_type = self.mt5.ORDER_TYPE_SELL if side == 'buy' else self.mt5.ORDER_TYPE_BUY
+        prices = {}
+        for order, position, volume in targets:
+            if (not all(isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,19}', value)
+                        for value in (order, position)) or type(volume) not in (int, float)
+                    or not math.isfinite(volume) or volume <= 0):
+                raise ValueError('Invalid close history target')
+            rows = self.read_timings.call('dealHistory', self.mt5.history_deals_get, ticket=int(order))
+            if not rows or len(rows) > 512:
+                continue
+            if any(not all(hasattr(row, key) for key in ('ticket','order','position_id','symbol','entry','type','volume','price'))
+                   or str(row.order) != order or str(row.position_id) != position or row.symbol != symbol
+                   or row.entry != 1 or row.type != expected_type or row.ticket <= 0
+                   or not math.isfinite(row.volume) or row.volume <= 0
+                   or not math.isfinite(row.price) or row.price <= 0 for row in rows):
+                continue
+            actual = math.fsum(row.volume for row in rows)
+            if len({row.ticket for row in rows}) == len(rows) and abs(actual - volume) <= 1e-8:
+                price = math.fsum(row.price * row.volume for row in rows) / actual
+                if math.isfinite(price) and price > 0:
+                    prices[order] = price
+        return dict(account=account.login, server=account.server, prices=prices)
 
     @serialized
     def entry_close_reconciliation(self, identifier, watch):
@@ -3927,6 +4109,11 @@ def _account_worker(connection, config, database):
                 diagnostic=None
                 detail=getattr(error,'entry_diagnostics',None)
                 connection.send((identifier,None,dict(reason=str(error),entryDiagnostics=detail) if detail is not None else str(error)))
+                if (candle_only or quote_only) and isinstance(error, TerminalDisconnected):
+                    # These readers have no rule thread to reconnect the SDK.
+                    # Let the supervisor reconnect with backoff and accept the
+                    # next request on a new connection.
+                    break
             finally:
                 if urgent: bridge.native_command_waiting.clear()
                 bridge.entry_diagnostics.finish(diagnostic)
@@ -3995,7 +4182,10 @@ class AccountWorker:
                     return False
                 self.rpc_owner = dict(method=method, started=time.monotonic(), at=time.time()*1000)
                 return True
-        urgent = method=='execute' or method=='check_opening' or method.startswith('entry_')
+        # Position verification sits on the path from an explicit click to
+        # entry admission. It may pass background reads, while mutations
+        # retain precedence and the request still reads the terminal.
+        urgent = method in ('execute', 'check_opening', 'position_presence') or method.startswith('entry_')
         mutation = method in ('execute','entry_cancel_limit','entry_common_stop')
         reentrant = self.lock._is_owned()
         with self.rpc_condition:
@@ -4119,7 +4309,7 @@ class AccountWorker:
     def call_if_idle(self, method, *args):
         """Low-priority read: do not queue behind an account trade or read."""
         if method not in ('entry_reconcile', 'quote_diagnostics'):
-            raise ValueError('Idle RPC is restricted to native reconciliation and quote diagnostics')
+            raise ValueError('Idle RPC does not support this method')
         return self._call(method, args, idle=True)
 
     def call_dispatched(self, sent, abort, deadline, method, *args):
@@ -4370,7 +4560,14 @@ def create_server(bridge, address, *, tls_context=None, handshake_timeout=3.0,
         raise ValueError('Invalid receiver admission limits')
     config = bridge.config
     stream_slots = threading.BoundedSemaphore(2)
-    level_sync = None
+    recent_writes = deque(maxlen=8)
+    writes_lock = threading.Lock()
+    try:
+        from lt_level_sync import create_level_sync
+    except ImportError:
+        level_sync = None  # Older packages can omit the optional companion.
+    else:
+        level_sync = create_level_sync(bridge)
     publisher=QuotePublisher(bridge)
     bridge.quote_publisher=publisher
 
@@ -4421,6 +4618,9 @@ def create_server(bridge, address, *, tls_context=None, handshake_timeout=3.0,
                 stream_slots.release()
 
         def handle_request(self):
+            self.command_metrics = None
+            request_start = time.perf_counter()
+            request_at = int(time.time()*1000)
             if config.get('clientCertificateRequired', False):
                 certificate = self.connection.getpeercert(binary_form=True)
                 expected = config.get('clientCertificateSha256', '')
@@ -4467,13 +4667,20 @@ def create_server(bridge, address, *, tls_context=None, handshake_timeout=3.0,
                         result = dict(account=str(config['account']), server=config['server'],
                             **bridge.chunk_entries.entry_events(int(query['since'][0]), timeout=10))
                     elif self.command=='POST' and route_path in ('/entry-plan-protection','/entry-plan-close','/entry-parent-take'):
+                        if self.headers.get('X-ISCC-Reply') == 'compact-v1':
+                            self.command_metrics = dict(receivedAt=request_at,
+                                requestReadMs=round((received[1]-request_start)*1000,3))
                         try:
                             if route_path=='/entry-parent-take':
                                 takes=getattr(bridge.chunk_entries,'partial_takes',None)
                                 if takes is None:raise ValueError('Parent partial take protocol unavailable')
                                 method=takes.command
                             else:method=bridge.chunk_entries.protection if route_path=='/entry-plan-protection' else bridge.chunk_entries.close_position
+                            call_at = time.perf_counter()
                             values=method(payload)
+                            if self.command_metrics is not None:
+                                self.command_metrics.update(beforeControlMs=round((call_at-request_start)*1000,3),
+                                    controlMs=round((time.perf_counter()-call_at)*1000,3))
                         except (ValueError,TypeError,KeyError) as error:
                             values={'result':dict(status='rejected',reason=str(error),id=payload.get('id') if isinstance(payload,dict) else None,
                                 entryId=payload.get('entryId') if isinstance(payload,dict) else None)}
@@ -4485,7 +4692,13 @@ def create_server(bridge, address, *, tls_context=None, handshake_timeout=3.0,
                                 accounts = {account: {key: value for key, value in details.items() if key != 'entryTiming'}
                                             for account, details in entry['accounts'].items()}
                                 values = dict(values, entry=dict(entry, accounts=accounts))
-                        with bridge.lock: result=bridge.envelope(**values)
+                        envelope_at = time.perf_counter()
+                        with bridge.lock:
+                            if self.command_metrics is not None:
+                                self.command_metrics['envelopeLockMs']=round((time.perf_counter()-envelope_at)*1000,3)
+                            result=bridge.envelope(**values)
+                        if self.command_metrics is not None:
+                            self.command_metrics['beforeSerializeMs']=round((time.perf_counter()-request_start)*1000,3)
                     elif self.command=='GET' and route_path=='/entry-readiness':
                         readiness=bridge.chunk_entries.account_readiness()
                         with bridge.lock: result=bridge.envelope(entryReadiness=readiness)
@@ -4628,7 +4841,9 @@ def create_server(bridge, address, *, tls_context=None, handshake_timeout=3.0,
                                '/orders':('decorated_orders',()), '/candle-levels':('candle_levels',()),
                                '/candle-symbols':('candle_symbols',(parse_qs(route.query).get('names',[''])[0],)),
                                '/candle-snapshot':('candle_snapshot',(parse_qs(route.query).get('symbol',[''])[0],)),
-                               '/minute-bars':('minute_bars',(parse_qs(route.query).get('symbol',[''])[0],int(parse_qs(route.query).get('limit',['10'])[0])))}
+                               '/minute-bars':('minute_bars',(parse_qs(route.query).get('symbol',[''])[0],
+                                   int(parse_qs(route.query).get('limit',['10'])[0]),
+                                   parse_qs(route.query,keep_blank_values=True).get('basis',['bid'])[0]))}
                     with (nullcontext() if getattr(bridge,'isolated_entries',False) else bridge.lock):
                         if self.command=='GET' and route_path in methods:
                             method,args = methods[route_path]
@@ -4652,11 +4867,14 @@ def create_server(bridge, address, *, tls_context=None, handshake_timeout=3.0,
                 self.reply(503, {'error': 'Receiver unavailable; verify MT5'})
 
         def reply(self, status, value):
-            body = json.dumps(value, allow_nan=False, separators=(',', ':') if self.command=='GET' else None).encode()
+            metrics = self.command_metrics if status == 200 else None
+            compact = metrics is not None
+            started = time.perf_counter()
+            body = json.dumps(value, allow_nan=False, separators=(',', ':') if self.command=='GET' or compact else None).encode()
+            encoded = time.perf_counter()
+            raw_size = len(body)
             compressed = False
-            # Only an explicit read client opts in. Trading replies and the
-            # streaming quote writer keep their original uncompressed framing.
-            if self.command=='GET' and len(body)>=4096 and 'gzip' in [x.strip().lower() for x in self.headers.get('Accept-Encoding','').split(',')]:
+            if (self.command=='GET' or compact) and len(body)>=(1024 if compact else 4096) and 'gzip' in [x.strip().lower() for x in self.headers.get('Accept-Encoding','').split(',')]:
                 packed = gzip.compress(body, compresslevel=1, mtime=0)
                 if len(packed)<len(body): body,compressed=packed,True
             self.send_response(status)
@@ -4664,6 +4882,33 @@ def create_server(bridge, address, *, tls_context=None, handshake_timeout=3.0,
             self.send_header('Content-Length', str(len(body)))
             if compressed: self.send_header('Content-Encoding', 'gzip')
             if self.command=='GET': self.send_header('Vary', 'Accept-Encoding')
+            if compact:
+                # Expose only opaque correlation ids, never order details.
+                trace = uuid.uuid4().hex
+                joined = len(body)<=12288
+                metrics.update(trace=trace,serializeMs=round((encoded-started)*1000,3),
+                    packMs=round((time.perf_counter()-encoded)*1000,3),rawBytes=raw_size,
+                    responseBytes=len(body),joined=joined,writeAt=int(time.time()*1000))
+                self.send_header('X-ISCC-Timing',json.dumps(metrics,separators=(',',':')))
+                write_start = time.perf_counter()
+                try:
+                    if joined:
+                        # BaseHTTPRequestHandler buffers status and headers until flush.
+                        self._headers_buffer.extend((b'\r\n',body))
+                        self.flush_headers()
+                    else:
+                        self.end_headers()
+                        self.wfile.write(body)
+                finally:
+                    elapsed=round((time.perf_counter()-write_start)*1000,3)
+                    with writes_lock:
+                        recent_writes.append((trace,elapsed))
+                return
+            if status==200 and self.command=='GET' and self.path in ('/health','/entry-readiness') and self.headers.get('X-ISCC-Timing')=='1':
+                with writes_lock:
+                    writes=list(recent_writes)
+                if writes:
+                    self.send_header('X-ISCC-Writes',json.dumps(writes,separators=(',',':')))
             self.end_headers()
             self.wfile.write(body)
 
@@ -4744,7 +4989,7 @@ class CoordinatorBridge(Bridge):
     """
     NATIVE_METHODS = frozenset(('entry_snapshot','entry_context','entry_admission','entry_primary_sizing','entry_positions','lot_specs',
         'execute','check_opening','entry_position_identity','entry_position_remainder','entry_common_stop','entry_common_stop_receipt',
-        'entry_protection_plan','entry_limit_state','entry_limit_states','entry_cancel_limit','entry_management','entry_close_reconciliation','entry_close_batch','entry_close_batch_finish','entry_reconcile',
+        'entry_protection_plan','entry_limit_state','entry_limit_states','entry_cancel_limit','entry_management','entry_close_reconciliation','entry_close_batch','entry_close_batch_finish','entry_close_prices','entry_reconcile',
         'entry_confirm_reconciled','local_management','orders','position_presence','close_rules'))
 
     def __init__(self, config, database, primary_worker):
@@ -4851,8 +5096,8 @@ class CoordinatorBridge(Bridge):
     def candle_snapshot(self, symbol):
         return self._candle_call('candle_snapshot',symbol)
 
-    def minute_bars(self, symbol, count=10):
-        return self._candle_call('minute_bars',symbol,count)
+    def minute_bars(self, symbol, count=10, basis='bid'):
+        return self._candle_call('minute_bars',symbol,count,basis)
 
     def _quote_call(self, method, *args):
         # Display reads own a separate SDK process and RPC pipe. Never fall
@@ -5205,17 +5450,29 @@ def serve(config_file):
     bridge.warm_group_executor()
     bridge.start_rules()
 
-    level_sync = None
+    try:
+        from lt_level_sync import create_level_sync
+    except ImportError:
+        pass
+    else:
+        create_level_sync(bridge, file.parent)
     context = server_tls_context(file.parent,config)
     server = create_server(bridge, (config.get('host', '127.0.0.1'), int(config.get('port', 9443))),
                            tls_context=context)
     print('MT5 receiver ready; trading enabled:', config.get('tradingEnabled', False), flush=True)
     mobile = None
     try:
-        pass
+        if file.with_name('mobile-config.json').is_file():
+            try:
+                import mobile_panel
+                mobile = mobile_panel.start(bridge, file.parent)
+            except Exception as error:
+                # The optional phone interface must never stop trading/rules.
+                print('Mobile panel unavailable:', type(error).__name__, flush=True)
         server.serve_forever()
     finally:
-        pass
+        if mobile:
+            mobile_panel.stop(mobile)
         if chart_root:
             bridge.chart_recorder.stop.set()
         server.server_close()

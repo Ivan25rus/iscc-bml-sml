@@ -445,7 +445,8 @@ function mountTradeSettings(ipc,toolbar,{accounts=true,timeExit=true,openInstrum
         }
         for(const row of data.registered || []) {
           if(row.platform!=='mt4')continue;
-          make('p',`MT4 · ${row.account} · ${row.server} · подготовлен, копирование недоступно`,discovered);
+          const suffix='копирование недоступно';
+          make('p',`MT4 · ${row.account} · ${row.server} · подготовлен, ${suffix}`,discovered);
         }
         if(!catalogScanning && data.scannedAt && !(data.candidates || []).length)make('p','Запущенные терминалы не найдены.',discovered);
       }catch(error){catalogScanning=false;catalogStatus.textContent=error.message;}

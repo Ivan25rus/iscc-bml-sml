@@ -136,14 +136,57 @@ class NewYorkTradeLimitTests(unittest.TestCase):
     def test_realized_profit_restores_budget_and_cash_flow_does_not(self):
         trades = [SimpleNamespace(type=0, profit=-1195, commission=-5), SimpleNamespace(type=1, profit=1000),
                   SimpleNamespace(type=2, profit=10000), SimpleNamespace(type=3, profit=2500)]
-        initial, pnl = daily_pnl(SimpleNamespace(), trades, 109800)
-        self.assertEqual((initial, pnl), (100000, -200))
+        initial, pnl, peak = daily_pnl(SimpleNamespace(), trades, 109800)
+        self.assertEqual((initial, pnl, peak), (100000, -200, 0))
         check_daily_budget(initial, pnl, 0, 250)
         check_daily_budget(initial, -1550, 0, 250)
         with self.assertRaisesRegex(ValueError, '1,8%'):
             check_daily_budget(initial, -1800, 0, 250)
         with self.assertRaisesRegex(ValueError, '1,8%'):
             check_daily_budget(initial, -1500, 60, 250)
+
+    def test_peak_uses_trade_order_including_commissions_and_ignores_cash_flows(self):
+        deals = (
+            SimpleNamespace(time_msc=4000, ticket=4, type=1, profit=-1800),
+            SimpleNamespace(time_msc=2000, ticket=2, type=0, commission=-10),
+            SimpleNamespace(time=1, ticket=1, type=1, profit=600),
+            SimpleNamespace(time_msc=2000, ticket=3, type=1, profit=100),
+            SimpleNamespace(time_msc=3000, ticket=5, type=2, profit=5000),
+        )
+        self.assertEqual(daily_pnl(SimpleNamespace(), deals, 103890), (100000, -1110, 690))
+
+    def test_credit_is_reconstructed_without_increasing_the_limit_for_today(self):
+        mt5 = SimpleNamespace()
+        deals = (SimpleNamespace(type=3, profit=1200.), SimpleNamespace(type=3, profit=-200.),
+                 SimpleNamespace(type=2, profit=25.), SimpleNamespace(type=1, profit=-50.))
+        self.assertEqual(daily_pnl(mt5, deals, -25., credit=6000.), (5000., -50., 0.))
+        self.assertEqual(daily_pnl(mt5, deals, 50.), (75., -50., 0.))
+        with self.assertRaisesRegex(ValueError, 'баланс на начало дня'):
+            daily_pnl(mt5, deals, -25., credit=1000.)
+        with self.assertRaisesRegex(ValueError, 'кредит MT5 на начало дня'):
+            daily_pnl(mt5, deals, -25., credit=999.)
+
+    def test_credit_funded_admission_keeps_daily_limit_and_refreshes_credit_proof(self):
+        f = self.fixture()
+        bridge, native = f.bridges[0], f.natives[0]
+        native.account.balance, native.account.credit = 0., 5000.
+        native.history_deals_get = lambda *args: ()
+        with self.assertRaisesRegex(ValueError, 'баланс на начало дня'):
+            bridge.daily_entry_risk()
+        bridge.config['riskCreditAccounts'] = [str(native.account.login)]
+        with patch('time.time', return_value=f.now):
+            budget = bridge.daily_entry_risk(), 0.
+            self.assertEqual((budget[0]['startBalance'], budget[0]['credit']), (5000., 5000.))
+            bridge._check_daily_entry_risk(native.account, budget, 12.5)
+            with self.assertRaisesRegex(ValueError, 'доступно 90.00'):
+                bridge._check_daily_entry_risk(native.account, budget, 90.01)
+            native.account.credit = 4999.
+            with self.assertRaisesRegex(ValueError, 'состояние счёта'):
+                bridge._check_daily_entry_risk(native.account, budget, 12.5)
+            native.account.credit = None
+            with self.assertRaisesRegex(ValueError, 'не подтверждены баланс и кредит'):
+                bridge.daily_entry_risk()
+        self.assertFalse(native.sent)
 
     def test_same_remaining_budget_before_and_after_session_open(self):
         f = self.fixture()

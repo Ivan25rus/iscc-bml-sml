@@ -31,10 +31,27 @@ function initService(api) {
       if (app.isReady?.() === false) throw Error('ISCC запускается; подключение MT5 ожидает готовности приложения');
       if (!adapter) {
         const connection = new MT5VPSAdapter(readConfig());
+        connection.splitQuotes = globalThis.process?.platform === 'darwin' && require('fs').existsSync(
+          path.join(app.getPath('userData'),'secure-tunnel','quotes_config'));
+        if(connection.splitQuotes) {
+          connection.splitReads=require('fs').existsSync(path.join(app.getPath('userData'),'secure-tunnel','reads_config'));
+          connection.onTransportResult=require('./tunnelRecovery').monitorRoutes(connection,tunnelRecovery,()=>
+            enrollment.busy || api.execution?.isTradingBusy?.() ||
+            [connection,...accountAdapters.values()].some(c=>c.inFlight.size || c.managementHasPositions ||
+              c.commandJournal?.records.some(r=>r.result?.status==='unknown' && Date.now()-r.at<300000)));
+        }
         connection.commandJournal = new CommandJournal(path.join(app.getPath('userData'), 'mt5-command-journal.json'), {asyncWrites:true});
         connection.commandJournal.prepareEntryPlans?.();
         connection.events = events;
         connection.quoteLogFile = path.join(app.getPath('userData'),'logs','mt5-quote-stream.jsonl');
+        let recoveryDelay=3000;
+        for(const row of (connection.commandJournal.records || []).slice(-100).reverse()) {
+          if(row.result?.status==='unknown' && Date.now()-row.at<86400000 &&
+             ['entry-close','entry-partial-close','entry-protection'].includes(row.operation)) {
+            connection.scheduleControlProof?.(row.id,[recoveryDelay,6000,12000]);
+            recoveryDelay+=3000;
+          }
+        }
         const canonicalSymbol = symbol => symbol === connection.config.spxSymbol ? 'SPX500'
           : symbol === connection.config.ustecSymbol ? 'USTEC' : symbol;
         connection.on('quote:updated', snapshot => {
@@ -106,7 +123,7 @@ function initService(api) {
       const rows=accountStates[String(current.config.account)]?.orders || [];
       const tickets=new Set(rows.map(row=>String(row.ticket)));
       for(const record of current.commandJournal.records) {
-        if(record.result.status!=='unknown' || current.inFlight?.has(record.ticket))continue;
+        if(record.result.status!=='unknown' || current.inFlight?.has(record.ticket) || current.proofTimers?.has(record.id))continue;
         const active=tickets.has(record.ticket) || current===primary && parents.has(record.ticket);
         const recent=now-record.at>=0 && now-record.at<=300000;
         const last=receiptAttempts.get(record) || 0;
@@ -163,7 +180,13 @@ function initService(api) {
     let connection;
     try {
       connection = api.mt5VPS.getAdapter();
-      const state=await connection.managementState({maxAgeMs:2000,allowPartial:true});
+      let state=await connection.managementState({maxAgeMs:2000,allowPartial:true});
+      if(Object.values(state.accountStates || {}).some(v=>v.connectionState==='checking' || v.evidenceReady===false)
+          && !connection.inFlight.size && !connection.connectionRestarting) {
+        await new Promise(resolve=>setTimeout(resolve,150));
+        if(!closing && !connection.inFlight.size && !connection.connectionRestarting)
+          state=await connection.managementState({maxAgeMs:-1,allowPartial:true});
+      }
       acceptManagement(state);
       const primary=state.accountStates?.[String(config.account)];
       if(!primary)throw Error('Нет состояния основного счёта');
@@ -171,14 +194,14 @@ function initService(api) {
       const accounts=[{account:String(config.account)},...copies].map(({account})=>{
         const health=state.accountStates?.[account];
         const status=healthyManagementAccount(health,account,config.server) ? 'ready'
-          : health?.connectionState==='unavailable' ? 'unavailable' : 'checking';
+          : health?.connectionState==='unavailable' ? 'unavailable' : health?.connectionState==='stale' ? 'stale' : 'checking';
         return {account,status};
       });
       connection.lastStatus={connected:true,message:`MT5 VPS · ${config.account}`,at:Date.now(),
         accounts,build:primary.build,clientBuild:require('./buildInfo').readBuildInfo()};
       if(connection.capabilities.includes('quote-stream'))connection.ensureQuoteStream();
       const degraded=accounts.filter(row=>row.status!=='ready');
-      if(degraded.length)connection.lastStatus.message+=' · '+degraded.map(row=>`${row.account}: ${row.status==='checking' ? 'проверка' : 'недоступен'}`).join(', ');
+      if(degraded.length)connection.lastStatus.message+=' · '+degraded.map(row=>`${row.account}: ${row.status==='checking' ? 'проверка' : row.status==='stale' ? 'данные устарели' : 'недоступен'}`).join(', ');
       else if(copies.length)connection.lastStatus.message+=' · счета '+copies.map(row=>`${row.account} ×${row.multiplier}`).join(', ');
       const deadline=require('./timeExit').timeExitConfig(config);
       if (deadline.enabled) connection.lastStatus.message += ` · закрытие ${deadline.time} NY`;
@@ -308,8 +331,8 @@ function initService(api) {
           .sort((a,b)=>(b.at || 0)-(a.at || 0)).slice(0,100)};
     } catch (error) { return {status:'rejected',reason:error.message}; }
   });
-  ipcMain.handle('mt5-vps:minute-bars',async(_evt,symbol)=>{
-    try{return {status:'ok',data:await api.mt5VPS.getAdapter().minuteBars(symbol)};}
+  ipcMain.handle('mt5-vps:minute-bars',async(_evt,symbol,basis)=>{
+    try{return {status:'ok',data:await api.mt5VPS.getAdapter().minuteBars(symbol,basis)};}
     catch(error){return {status:'rejected',reason:error.message};}
   });
   ipcMain.handle('mt5-vps:prepare-entry',async () => {

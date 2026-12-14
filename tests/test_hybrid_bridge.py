@@ -97,6 +97,44 @@ class HybridBridgeTests(unittest.TestCase):
         self.assertEqual(result['status'], 'ok'); self.assertEqual(result['sl'],24988.)
         self.assertEqual(len(self.mt5.sent),1)
 
+    def test_parent_stop_can_reduce_slipped_gold_position_back_to_its_budget(self):
+        self.bridge.config['symbols'].append('XAUUSD')
+        self.mt5.info.trade_tick_size = .01
+        self.mt5.tick.bid, self.mt5.tick.ask = 3658.90, 3659.06
+        self.mt5.positions = [self.mt5.position(71, 3659.11, 3661.28, 133., 1)]
+        self.mt5.positions[0].symbol = 'XAUUSD'
+        request = self.payload()
+        del request['stopDistance']
+        request.update(id='parent-protection:'+'a'*64, symbol='XAUUSD', side='sell',
+                       riskBudget=266.36, maxVolume=133., sl=3660.72, normalizePrices=True)
+        unsafe = dict(request, id='parent-protection:'+'b'*64, sl=3661.12)
+        result = self.bridge.entry_protection_plan(unsafe)
+        self.assertEqual(result['reason'], 'Common stop exceeds the reserved risk budget')
+        self.assertFalse(result['mutationStarted'])
+        self.assertEqual(self.bridge.entry_protection_plan(request)['status'], 'ok')
+        self.assertEqual(self.mt5.sent, [])
+        result = self.bridge.entry_common_stop(request)
+        self.assertEqual(result['status'], 'ok')
+        self.assertAlmostEqual(result['riskUsed'], 214.13, places=2)
+        self.assertEqual([row['sl'] for row in self.mt5.sent], [3660.72])
+
+    def test_over_budget_parent_cannot_widen_one_ticket_or_reserve_more_volume(self):
+        self.mt5.positions[1].sl = 24992.
+        request = self.payload()
+        del request['stopDistance']
+        request.update(id='parent-protection:'+'c'*64, riskBudget=25., sl=24990., normalizePrices=True)
+        variants = (
+            request,
+            dict(request, sl=24994., remainingVolume=1., adversePrice=25006.),
+            dict(request, id='automatic-stop', sl=24994.),
+        )
+        for item in variants:
+            with self.subTest(item=item):
+                result = self.bridge.entry_protection_plan(item)
+                self.assertEqual(result['reason'], 'Common stop exceeds the reserved risk budget')
+                self.assertFalse(result['mutationStarted'])
+        self.assertEqual(self.mt5.sent, [])
+
     def test_changed_or_closed_position_rejects_before_any_send(self):
         payload = self.payload(); self.mt5.positions[1].volume = .8
         result = self.bridge.entry_common_stop(payload)

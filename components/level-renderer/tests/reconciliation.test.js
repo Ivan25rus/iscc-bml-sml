@@ -2,6 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { CandleLevelSync } = require('../module/candleLevels');
 const { snapshotCandlePage } = require('../module/page');
+const {makeCandleScene}=require('./candle-scene');
 const SYMBOL = 'CAPITALCOM:NAS100';
 const source = { symbol: SYMBOL, serverUpdateTime: 10, state: { type: 'LineToolHorzLine',
   points: [{ time_t: 1791981720, interval: '1', price: 30000 }], state: { symbol: SYMBOL } } };

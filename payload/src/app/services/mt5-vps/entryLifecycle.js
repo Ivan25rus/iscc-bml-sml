@@ -126,6 +126,23 @@ function positionForOpening(entry,item) {
   return (entry.children || []).map(child=>child.positions?.[item.account]).find(row=>
     String(row?.openingTicket || row?.ticket)===item.ticket);
 }
+function matchesOpeningVolume(entry,item,position,proof) {
+  if(!Number.isFinite(proof.volume) || !Number.isFinite(position.volume) || position.volume<=0)return false;
+  if(Math.abs(proof.volume-position.volume)<1e-8)return true;
+  // A confirmed partial close rewrites the remaining position size, while
+  // balanced history still identifies the original market fill.
+  const account=item.account,lane=entry.accounts?.[account];
+  const fills=entry.children.filter(child=>child.positions?.[account]);
+  const child=fills[0],original=child?.volumes?.[account];
+  return entry.accountExecution==='independent-v5' && entry.lanePhases?.[account]==='stopped'
+    && lane?.userStopped===true && lane.entryStatus==='stopped' && lane.pendingVolume===0
+    && lane.entryReason==='Parent partially closed by user; no automatic refill'
+    && fills.length===1 && child.positions[account]===position && child.type==='market'
+    && child.state==='confirmed' && child.result?.status==='ok' && Number.isFinite(original)
+    && original===lane.targetVolume && position.volume===lane.filledVolume && original>position.volume
+    && Number.isInteger(proof.outgoingDeals) && proof.outgoingDeals>=2 && proof.incomingDeals===1
+    && Math.abs(proof.volume-original)<1e-8;
+}
 function exactClosedOpening(entry,item,history) {
   const position=positionForOpening(entry,item);
   const proof=history?.openingProof;
@@ -139,7 +156,7 @@ function exactClosedOpening(entry,item,history) {
   return history?.phase==='closed' && proof?.kind==='exact-balanced-opening-v1' && position
     && proof.openingTicket===item.ticket && proof.positionId===String(position.ticket)
     && proof.symbol===entry.symbol && proof.side===entry.side
-    && Number.isFinite(proof.volume) && Math.abs(proof.volume-position.volume)<1e-8
+    && matchesOpeningVolume(entry,item,position,proof)
     && Number.isFinite(position.fillPrice) && Number.isFinite(proof.fillPrice)
     && Math.abs(proof.fillPrice-position.fillPrice)<1e-8;
 }

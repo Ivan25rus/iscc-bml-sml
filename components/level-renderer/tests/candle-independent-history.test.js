@@ -1,5 +1,34 @@
 const test=require('node:test'),assert=require('node:assert/strict');
-const {readCandleHistory}=require('../module/page');
+const vm = require('node:vm');
+const {readCandleHistory, readHistoryFromBackground}=require('../module/page');
+
+test('historical requests skip protected layouts and visible tabs sharing a live feed', async () => {
+  const anchor = { symbol: 'SPREADEX:SPX', interval: 'M5', time: 1791981720 };
+  const targets = [
+    { layout: 'source', webSocketDebuggerUrl: 'source-socket' },
+    { layout: 'visible', webSocketDebuggerUrl: 'visible-socket' },
+    { layout: 'background', webSocketDebuggerUrl: 'background-socket' },
+    { layout: 'unused', webSocketDebuggerUrl: 'unused-socket' }
+  ];
+  const signal = new AbortController().signal;
+  const evaluated = [], requested = [];
+  const evaluate = (url, expression, options) => {
+    assert.equal(options.signal, signal);
+    evaluated.push(url);
+    return vm.runInNewContext(expression, {
+      document: { visibilityState: url === 'visible-socket' ? 'visible' : 'hidden' },
+      request(value) { requested.push([url, JSON.stringify(value)]); return { bars: [[anchor.time, 3, 2]] }; }
+    });
+  };
+  const read = list => readHistoryFromBackground(list, new Set(['source']), t => t.layout,
+    evaluate, anchor, 'request', signal);
+  assert.equal(await read(targets.slice(0, 2)), null);
+  assert.deepEqual(requested, []);
+  evaluated.length = 0;
+  assert.equal((await read(targets)).bars[0][0], anchor.time);
+  assert.deepEqual(evaluated, ['visible-socket', 'background-socket']);
+  assert.deepEqual(requested, [['background-socket', JSON.stringify(anchor)]]);
+});
 test('Missing D1 candle uses its own bounded data session and exact calendar without changing the M1 chart',async()=>{
   const anchor={symbol:'CAPITALCOM:NAS100',interval:'D1',time:1789336800};
   const calls=[];let destroyed=0;

@@ -1,8 +1,9 @@
 #property strict
-#property version "1.00"
+#property version "1.01"
 
 #define MAX_BATCHES 8
 #define MAX_POSITIONS 100
+#define FILL_HINT_SLOTS 64
 
 input long ExpectedAccount=0;
 input string ExpectedServer="";
@@ -60,7 +61,7 @@ bool SaveReady()
    const string pending=directory+"ready.tmp";
    const int file=FileOpen(pending,FILE_WRITE|FILE_TXT|FILE_ANSI,0,CP_UTF8);
    if(file==INVALID_HANDLE) return false;
-   const bool wrote=FileWriteString(file,"1\t"+(string)ExpectedAccount+"\t"+ExpectedServer+"\n")>0;
+   const bool wrote=FileWriteString(file,"2\t"+(string)ExpectedAccount+"\t"+ExpectedServer+"\n")>0;
    FileClose(file);
    return wrote && FileMove(pending,0,directory+"ready",FILE_REWRITE);
 }
@@ -258,6 +259,23 @@ void OnTimer()
 
 void OnTradeTransaction(const MqlTradeTransaction &transaction,const MqlTradeRequest &request,const MqlTradeResult &result)
 {
+   // TRADE_TRANSACTION_DEAL_ADD can arrive before the order view changes.
+   // Publish a bounded hint only. The receiver will read the exact order.
+   if(transaction.type==TRADE_TRANSACTION_DEAL_ADD && transaction.order>0 && transaction.deal>0
+      && (transaction.deal_type==DEAL_TYPE_BUY || transaction.deal_type==DEAL_TYPE_SELL)
+      && transaction.symbol!="" && AccountMatches())
+   {
+      const string marker=directory+"fill-"+(string)(transaction.order%FILL_HINT_SLOTS)+".hint";
+      const int file=FileOpen(marker+".tmp",FILE_WRITE|FILE_TXT|FILE_ANSI,0,CP_UTF8);
+      if(file!=INVALID_HANDLE)
+      {
+         const bool wrote=FileWriteString(file,"1\t"+(string)ExpectedAccount+"\t"+ExpectedServer+"\t"
+                          +transaction.symbol+"\t"+(string)transaction.order+"\t"+(string)transaction.deal+"\n")>0;
+         FileClose(file);
+         if(wrote) FileMove(marker+".tmp",0,marker,FILE_REWRITE);
+      }
+      return;
+   }
    if(transaction.type!=TRADE_TRANSACTION_REQUEST || !AccountMatches() || result.request_id==0) return;
    for(int i=0;i<MAX_BATCHES;i++)
       for(int j=0;j<batches[i].count;j++)

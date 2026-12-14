@@ -1,8 +1,45 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {EntryCloseControl,pendingEntryCloseConfirmation}=require('../payload/src/app/services/mt5-vps/entryCloseControl');
+const {EntryCloseControl,liveEntryCloseConfirmation,pendingEntryCloseConfirmation}=require('../payload/src/app/services/mt5-vps/entryCloseControl');
+const {entryClosePrices}=require('../payload/src/app/services/mt5-vps/entryControlState');
 const open=()=>({id:'entry-a',symbol:'USTEC',side:'buy',executionPolicy:'hybrid-market-limit-v1',
   hasOpenPositions:true,positionsConfirmed:true,phase:'completed'});
+test('Close price uses confirmed fills weighted by volume and hides incomplete prices',()=>{
+  const fill=(fillPrice,filledVolume)=>({status:'ok',operation:'close',fillPrice,filledVolume});
+  const result={accountResults:{
+    900000003:{status:'ok',positions:[fill(3652.15,6),fill(3652.25,2)]},
+    900000004:{status:'ok',positions:[fill(3652.15,6),fill(0,2)]},
+    900000005:{status:'unknown',positions:[fill(3652.15,6)]}
+  }};
+  assert.deepEqual(entryClosePrices(result),{900000003:'3652,175'});
+});
+test('The close button reports the recovered example price in the confirmation',async()=>{
+  const {readFileSync}=require('node:fs');
+  const {runInNewContext}=require('node:vm');
+  const source=readFileSync(require.resolve('../reference/renderer-functions.js.txt'),'utf8');
+  const entry=open(),toasts=[];
+  const context={
+    chunkEntriesByKey:new Map([['gold',entry]]),
+    chunkCloseControl:new EntryCloseControl(),chunkEntryBusy:new Set(),chunkEntryStopBusy:new Set(),
+    chunkCloseConfirmations:new Map(),chunkCloseInFlight:new Set(),chunkCloseUnknown:new Set(),
+    ipcRenderer:{invoke:async()=>({status:'ok',entry:{...entry,hasOpenPositions:false},accountResults:{
+      900000004:{status:'ok',positions:[{status:'ok',operation:'close',filledVolume:6,fillPrice:3652.15}]}
+    }})},
+    paintChunkEntry(){},releaseChunkEntryAfterClose(){},entryClosePrices,
+    displayMT5Account:id=>id==='900000004'?'Example':id,toast:message=>toasts.push(message)
+  };
+  runInNewContext(source.slice(source.indexOf('async function closeChunkPosition('),source.indexOf('function releaseChunkEntryAfterClose(')),context);
+  await context.closeChunkPosition('gold',entry.id);
+  assert.deepEqual(toasts,['Весь набор закрыт. Example по 3652,15']);
+});
+test('A durable account close is displayed while its peer and the group receipt are pending',()=>{
+  const entry={...open(),accountExecution:'independent-v5',accounts:{900000003:{filledVolume:134,closurePending:'request'},900000004:{filledVolume:3.4}}};
+  assert.equal(liveEntryCloseConfirmation(entry),null);
+  entry.accounts[900000004].positionsClosed=true;
+  assert.deepEqual(liveEntryCloseConfirmation(entry),{caption:'Подтверждено 1 из 2',
+    detail:'Ожидаем итоговое подтверждение команды закрытия от VPS.',accounts:'900000003 · сверяется\n900000004 · закрыто'});
+  assert.equal(entry.hasOpenPositions,true);
+});
 test('Deferred or missing position fields retain the positively observed close control',()=>{
   const c=new EntryCloseControl(),entry=open();assert.deepEqual(c.state(entry),{visible:true,disabled:false,checking:false});
   assert.deepEqual(c.state({...entry,hasOpenPositions:null,positionsConfirmed:false,lifecycleDeferred:true}),{visible:true,disabled:false,checking:true});

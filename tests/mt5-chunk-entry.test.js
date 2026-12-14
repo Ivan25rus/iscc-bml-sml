@@ -8,7 +8,7 @@ const {CommandJournal}=require('../payload/src/app/services/mt5-vps/commandJourn
 const {buildEntryRequest}=require('../payload/src/app/services/mt5-vps/chunkEntryClient');
 
 const config={enabled:true,account:'900000002',server:'Example-MT5',spxSymbol:'SPX500',ustecSymbol:'USTEC',
-  followers:[{account:'900000001',multiplier:.7,enabled:true},{account:'152657',multiplier:1,enabled:false}],
+  followers:[{account:'900000001',multiplier:.7,enabled:true},{account:'800000017',multiplier:1,enabled:false}],
   timeExit:{enabled:true,time:'15:00'}};
 const plan={ticker:'USTEC',orderSide:'buy',referencePrice:30002,stopPrice:29990,takeProfitPts:2400,tickSize:.01,
   totalQty:1,chunkVolume:.2,maxGap:2,riskUsd:12.5,level:30000,stopMode:'level',stopOffsetPts:1000};

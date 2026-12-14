@@ -31,13 +31,13 @@ function createQuoteContinuity() {
     summary:()=>({...counters})
   };
 }
-function createQuoteBacklogDetector() {
+function createQuoteBacklogDetector(minDelayMs=3000) {
   let previousGap;
   return timing => {
-    if (timing.accepted || timing.writeToArrivalMs < 2500) previousGap = undefined;
+    if (timing.accepted || timing.writeToArrivalMs < minDelayMs-500) previousGap = undefined;
     if (timing.accepted || !timing.sameStream || timing.arrivalGapMs < 750 ||
         !(timing.captureGapMs > 0 && timing.captureGapMs <= 300) ||
-        !(timing.processingDelayMs <= 100) || !(timing.writeToArrivalMs >= 3000)) return false;
+        !(timing.processingDelayMs <= 100) || !(timing.writeToArrivalMs >= minDelayMs)) return false;
 
     const elapsed = timing.receivedAt - previousGap?.receivedAt;
     const reconnect = elapsed > 0 && elapsed <= 5000 &&

@@ -51,11 +51,56 @@ class MinuteChartTests(unittest.TestCase):
             with self.subTest(count=count),self.assertRaises(ValueError):b.minute_bars('USTEC',count)
         self.assertEqual(calls,[])
 
+    def test_ask_bars_use_real_tick_ohlc_and_reread_the_unfinished_minute(self):
+        bridge,_,bid_calls,now=self.model(30)
+        offset=7200
+        calls=[]
+        def tick(seconds,ask,ms=200):
+            return dict(time=now+offset+seconds,time_msc=(now+offset+seconds)*1000+ms,bid=99.,ask=ask)
+        ticks=[tick(-120,102.5), tick(-60,101.2), tick(-25,103.7), tick(-15,100.3),
+               tick(-10,0.), tick(-1,102.1), tick(0,104.1), tick(1,103.1,900), tick(2,106.)]
+        bridge.mt5.COPY_TICKS_INFO=7
+        def copy_ticks(symbol,start,end,flags):
+            calls.append((symbol,start,end,flags))
+            return [row for row in ticks if start*1000 <= row['time_msc'] <= end*1000]
+        bridge.mt5.copy_ticks_range=copy_ticks
+        bridge.mt5.symbol_info_tick=lambda symbol:SimpleNamespace(**ticks[-2])
+        with patch('mt5_bridge.time.time',return_value=now+4),patch('candle_levels.available_symbol'):
+            ask=bridge.minute_bars('USTEC',30,'ask')
+            self.assertEqual(ask['basis'],'ask')
+            self.assertEqual(ask['bars'],[[now-120,102.5,102.5,102.5,102.5],
+                                          [now-60,101.2,103.7,100.3,102.1],
+                                          [now,104.1,104.1,103.1,103.1]])
+            self.assertEqual(ask['lastTickAt'],(now+1)*1000+900)
+            self.assertEqual(bridge.minute_bars('USTEC',30,'ask'),ask)
+            self.assertEqual(bridge.minute_bars('USTEC',30)['basis'],'bid')
+        self.assertEqual(calls,[('USTEC',now+offset-29*60,now+offset+2,7)])
+        self.assertEqual(len(bid_calls),1)
+        ticks += [tick(59,105.8),tick(60,106.3)]
+        bridge.mt5.symbol_info_tick=lambda symbol:SimpleNamespace(**ticks[-1])
+        with patch('mt5_bridge.time.time',return_value=now+61),patch('candle_levels.available_symbol'):
+            later=bridge.minute_bars('USTEC',30,'ask')
+        self.assertEqual(calls[-1],('USTEC',now+offset,now+offset+61,7))
+        self.assertEqual(later['bars'][:2],ask['bars'][:2])
+        self.assertEqual(later['bars'][-2:],[[now,104.1,106.,103.1,105.8], [now+60,106.3,106.3,106.3,106.3]])
+
+    def test_unavailable_ask_history_never_falls_back_to_bid(self):
+        bridge,_,bid_calls,now=self.model()
+        bridge.mt5.symbol_info_tick=lambda symbol:SimpleNamespace(time=now+7200,time_msc=0)
+        bridge.mt5.COPY_TICKS_INFO=7
+        bridge.mt5.copy_ticks_range=lambda *args:None
+        with patch('mt5_bridge.time.time',return_value=now+1),patch('candle_levels.available_symbol'):
+            with self.assertRaisesRegex(ValueError,'Ask tick history is unavailable'):
+                bridge.minute_bars('USTEC',30,'ask')
+            with self.assertRaisesRegex(ValueError,'Invalid minute chart price basis'):
+                bridge.minute_bars('USTEC',30,'price')
+        self.assertEqual(bid_calls,[])
+
     def test_chart_read_is_routed_to_the_existing_separate_read_only_client(self):
         calls=[];b=object.__new__(CoordinatorBridge);b._candle_call=lambda *args:calls.append(args) or {'bars':[]}
         self.assertEqual(b.minute_bars('USTEC'),{'bars':[]})
-        self.assertEqual(b.minute_bars('USTEC',30),{'bars':[]})
-        self.assertEqual(calls,[('minute_bars','USTEC',10),('minute_bars','USTEC',30)])
+        self.assertEqual(b.minute_bars('USTEC',30,'ask'),{'bars':[]})
+        self.assertEqual(calls,[('minute_bars','USTEC',10,'bid'),('minute_bars','USTEC',30,'ask')])
         worker=SimpleNamespace(minute_bars=lambda symbol:{'symbol':symbol})
         self.assertEqual(native_worker_method(worker,'minute_bars',('USTEC',),candle_only=True),{'symbol':'USTEC'})
         with self.assertRaises(ValueError):native_worker_method(worker,'execute',(),candle_only=True)

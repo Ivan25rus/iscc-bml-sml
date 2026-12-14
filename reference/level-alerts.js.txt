@@ -1,0 +1,33 @@
+  let levelAlerts;
+  const preparation = require('./services/mt5-vps/approachPreparation').createApproachPreparation({
+    getGroups:() => servicesApi.levelTrack?.snapshot?.().config.groups || [],
+    warm:() => servicesApi.mt5VPS.getAdapter().warmExecutionConnection(),
+    onNear:near => servicesApi.mt5VPS.getAdapter().setQuoteFast(near),
+    onState:value => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('mt5-vps:preparation',value);
+    },
+    onApproach:value => {
+      levelAlerts?.approach(value);
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      mainWindow.webContents.send('mt5-vps:approach',value);
+    }
+  });
+  levelAlerts=require('./services/levelAlerts/ipc').register({app,ipcMain,getCurrent:ticker=>preparation.getState(ticker)});
+  const preparationTimer = setInterval(() => preparation.tick(),250);
+  preparationTimer.unref?.();
+  const stopLevelGroupUpdates = servicesApi.levelTrack?.on('config', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('level-track:groups-updated', servicesApi.levelTrack.snapshot().config.groups);
+  });
+  app.once('will-quit',() => {clearInterval(preparationTimer); preparation.close(); stopLevelGroupUpdates?.();});
+  const previewRevisions=new Map();
+  instrumentInfo.on('updated', snapshot => {
+    if (snapshot.provider !== 'mt5-vps' || !mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('instrument:updated',snapshot);
+    preparation.update(snapshot);
+    const revision=(previewRevisions.get(snapshot.symbol) || 0)+1;
+    previewRevisions.set(snapshot.symbol,revision);
+    servicesApi.levelTrack?.resolveNearestTrackedLevel({ticker:snapshot.symbol,context:{instrumentSnapshot:snapshot}})
+      .then(result => { if (previewRevisions.get(snapshot.symbol)===revision && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('level-track:preview-updated',{ticker:snapshot.symbol,result}); })
+      .catch(() => {});
+  });

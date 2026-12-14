@@ -8,6 +8,20 @@ function fixture() {
   journal.save=async()=>{};
   return journal;
 }
+test('Failed receipt persistence leaves the ticket blocked until a durable confirmation',async()=>{
+  const journal=fixture();
+  journal.save=async()=>{throw Error('ENOSPC');};
+  await assert.rejects(journal.reconcile(async()=>({status:'ok'}),{id:'current'}),/ENOSPC/);
+  journal.save=async()=>{};
+  let sends=0;
+  const run=()=>journal.run('close',{ticket:'entry:current',id:'next'},async()=>{sends++;return {status:'ok'};});
+  assert.equal((await run()).status,'unknown');
+  assert.equal(sends,0);
+  await journal.reconcile(async()=>({status:'ok'}),{id:'current'});
+  assert.equal((await run()).status,'ok');
+  await run();
+  assert.equal(sends,1);
+});
 test('Scoped reconciliation never reads or releases unrelated unknown commands',async()=>{
   const journal=fixture(),seen=[];
   await journal.reconcile(async id=>{seen.push(id);if(id==='old')throw Error('Unrelated receipt unavailable');return {status:'ok'};},{ticket:'entry:current'});

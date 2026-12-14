@@ -9,23 +9,78 @@ import time
 BATCH_ID = re.compile(r'[a-f0-9]{64}')
 MAX_TICKETS = 100
 RESPONSE_TIMEOUT = 2.0
+FILL_HINT_SLOTS = 64
 
 
 def terminal_folder(terminal_path, account):
     return Path(terminal_path) / 'MQL5' / 'Files' / 'ISCCAsyncClose' / str(account)
 
 
-def ready_folder(terminal_path, account, server):
-    folder = terminal_folder(terminal_path, account)
+def ready_protocol(folder, account, server):
     try:
         marker = folder / 'ready'
         if not -1 <= time.time() - marker.stat().st_mtime <= 4:
             return None
-        if marker.read_bytes().decode('utf-8').strip().split('\t') == ['1', str(account), server]:
-            return folder
+        version, *identity = marker.read_bytes().decode('utf-8').strip().split('\t')
+        if version in ('1', '2') and identity == [str(account), server]:
+            return int(version)
     except (OSError, UnicodeError):
         pass
     return None
+
+
+def ready_folder(terminal_path, account, server):
+    folder = terminal_folder(terminal_path, account)
+    return folder if ready_protocol(folder, account, server) else None
+
+
+def pending_fill_hints(folder, account, server, symbol, tickets, seen):
+    """Best-effort hints for captured orders, never execution evidence."""
+    hints = []
+    for ticket in tickets:
+        if not re.fullmatch(r'[1-9][0-9]{0,19}', ticket):
+            continue
+        slot = int(ticket) % FILL_HINT_SLOTS
+        marker = folder / ('fill-' + str(slot) + '.hint')
+        try:
+            info = marker.stat()
+            if info.st_size > 512 or not -1 <= time.time()-info.st_mtime <= 2:
+                continue
+            fields = marker.read_bytes().decode('utf-8').rstrip('\r\n').split('\t')
+            if len(fields) != 6 or fields[:5] != ['1', str(account), server, symbol, ticket]:
+                continue
+            deal = fields[5]
+            stamp = (ticket, deal, info.st_mtime_ns)
+            if not re.fullmatch(r'[1-9][0-9]{0,19}', deal) or seen.get(slot) == stamp:
+                continue
+            seen[slot] = stamp
+            hints.append(ticket)
+        except (OSError, UnicodeError):
+            continue
+    return hints
+
+
+def close_proof_checks(delays, folder, account, server, symbol, orders):
+    """Allow one early history check per interval without blocking the MT5 worker."""
+    started = time.monotonic()
+    seen = {}
+    hint_path = Path(folder) if folder and len(orders) <= FILL_HINT_SLOTS else None
+    for delay in delays:
+        now = time.monotonic()
+        if now >= started + delays[-1]:
+            break
+        due = started + delay
+        if hint_path:
+            while now < due:
+                if pending_fill_hints(hint_path, account, server, symbol, orders, seen):
+                    yield
+                    break
+                time.sleep(min(.01, max(0, due - time.monotonic())))
+                now = time.monotonic()
+        remaining = due - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+        yield
 
 
 def publish(folder, batch, account, server, expires_ms, requests):
@@ -80,7 +135,9 @@ def read_reply(folder, batch, requests):
         if submitted == '0':
             result.update(status='rejected', dispatchNotSent=True, reason='Terminal did not submit this close')
         elif (retcode == 10009 and re.fullmatch(r'[1-9][0-9]{0,19}', order)
-              and abs(filled - requests[ticket]) <= 1e-8 and price > 0):
+              and abs(filled - requests[ticket]) <= 1e-8):
+            # DONE identifies the close order even if its execution price is
+            # still absent. The coordinator still requires full exit evidence.
             result.update(status='ok', providerOrderId=order, filledVolume=filled, fillPrice=price)
             result.pop('reason')
         results[ticket] = result

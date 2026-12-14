@@ -1,5 +1,5 @@
 """Seven entry-check improvements: fake MT5, temporary SQLite, no network."""
-import copy,json,pathlib,sys,threading,time,unittest
+import copy,json,os,pathlib,sys,threading,time,unittest
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -175,6 +175,29 @@ class EntryCheckBatchTests(unittest.TestCase):
         with patch.object(native, 'orders_get', return_value=None):
             result = f.primary.entry_context('USTEC', (), (('100', .4),))
         self.assertEqual(result['pendingLimitChanges'], [])
+        self.assertFalse(native.sent)
+
+    def test_trade_event_prioritizes_only_the_matching_pending_order_once(self):
+        from async_parent_close import terminal_folder
+        from tempfile import TemporaryDirectory
+        _, f, _ = self.model()
+        native = f.natives[0]
+        with TemporaryDirectory() as directory:
+            folder=terminal_folder(directory,'900000002');folder.mkdir(parents=True)
+            server=f.primary.config['server']
+            marker=folder/'fill-36.hint'
+            terminal_info=native.terminal_info()
+            terminal_info.data_path=directory
+            with patch.object(native,'terminal_info',return_value=terminal_info), patch.object(native,'orders_get') as orders:
+                def changes():
+                    os.utime(marker,(time.time(),time.time()))
+                    return f.primary.entry_context('USTEC',(),(('100',None),('101',None)))['pendingLimitChanges']
+                marker.write_text(f'1\t900000002\t{server}\tXAUUSD\t100\t908\n')
+                self.assertEqual(changes(),[])
+                marker.write_text(f'1\t900000002\t{server}\tUSTEC\t100\t909\n')
+                self.assertEqual(changes(),['100'])
+                self.assertEqual(changes(),[])
+                self.assertFalse(orders.called)
         self.assertFalse(native.sent)
 
     def test_absent_cancel_view_reads_same_order_history_once(self):

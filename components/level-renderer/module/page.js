@@ -39,21 +39,29 @@ function candleWindowReader(api, info) {
 function snapshotCandlePage(makeWindowReader = candleWindowReader, options = {}) {
   const symbols = new Set(Array.isArray(options.sources) ? options.sources.slice(0, 32)
     : ['CAPITALCOM:NAS100', 'SPREADEX:SPX', 'CAPITALCOM:US500']);
+  const sharedSymbols = new Set(options.sharedSymbols || []);
   const collection = window._exposed_chartWidgetCollection;
   // An empty response without an acknowledgement token clears any prior
   // inventory proof while TradingView replaces its chart content.
-  if (!collection?.getAll || collection._loadingContent === true) return { sources: [], series: [] };
+  if (!collection?.getAll || collection._loadingContent === true)
+    return options.savedOnly ? { deferredSave: true } : { sources: [], series: [] };
   const layouts = options.sourceLayouts || {}, readOnly = collection.readOnly?.() === true;
   const scoped = /^[A-Za-z0-9_-]{1,128}$/.test(options.scope || '');
   for (const symbol of symbols) {
     const selected = layouts[symbol];
-    if ((selected && (!scoped || selected !== options.scope)) || (readOnly && (!selected || !scoped))) symbols.delete(symbol);
+    const matches = Array.isArray(selected) ? selected.includes(options.scope) : selected === options.scope;
+    if ((selected && (!scoped || !matches)) || (readOnly && (!selected || !scoped))) symbols.delete(symbol);
   }
   if (readOnly && !symbols.size) return { sources: [], series: [] };
   const sources = [], series = [], panels = [], needed = new Map();
   const widgets = collection.getAll();
+  const chartApi = window.TradingViewApi;
+  // TradingView retains widgets from larger layouts. Only charts in the
+  // current layout have valid indices and participate in drawing sync.
+  const chartCount = chartApi?.chartsCount?.() ?? widgets.length;
   const inventory = /^[A-Za-z0-9_-]{1,128}$/.test(options.scope || '')
-    ? { scope: options.scope, complete: widgets.length <= 16, symbols: [] } : null;
+    ? { scope: options.scope, complete: chartCount > 0 && chartCount <= 16 && chartCount <= widgets.length,
+      symbols: [] } : null;
   const inventories = new Map();
   const selective = options.selective === true;
   const period = value => {
@@ -80,14 +88,18 @@ function snapshotCandlePage(makeWindowReader = candleWindowReader, options = {})
   for (const anchor of anchors.slice(0, 2000)) {
     if (anchor) addAnchor(anchor.symbol, anchor.interval, anchor.time);
   }
-  for (const [widgetIndex, widget] of widgets.slice(0, 16).entries()) {
+  for (const [widgetIndex, widget] of widgets.slice(0, Math.min(chartCount, 16)).entries()) {
     const model = widget.model?.(), main = model?.mainSeries?.();
     const symbol = main?.symbol?.();
     if (!symbols.has(symbol)) continue;
-    if (!inventories.has(symbol)) inventories.set(symbol, { symbol, ids: new Set(), complete: true, unsafe: false, pendingSaveIds: new Set() });
+    if (!inventories.has(symbol)) inventories.set(symbol, { symbol, ids: new Set(), complete: true, unsafe: false,
+      pendingSaveIds: new Set(), sharedIds: sharedSymbols.has(symbol) ? new Set() : null });
     const contents = inventories.get(symbol);
-    if (widget._inLoadingState === true || main.isLoading()) { contents.unsafe = true; continue; }
     const synchronizer = widget.lineToolsSynchronizer?.();
+    if (options.savedOnly && (widget._inLoadingState === true || main.isLoading() || widget.isReady?.() !== true
+      || synchronizer?.hasPendingSaveRequests?.() !== false
+      || synchronizer?.hasPendingLoadRequests?.() !== false)) return { deferredSave: true };
+    if (widget._inLoadingState === true || main.isLoading()) { contents.unsafe = true; continue; }
     if (widget.isReady?.() !== true || synchronizer?.hasPendingLoadRequests?.() !== false) contents.unsafe = true;
     if (synchronizer?.hasPendingSaveRequests?.() !== false) {
       contents.complete = false;
@@ -116,14 +128,18 @@ function snapshotCandlePage(makeWindowReader = candleWindowReader, options = {})
       if (!Number.isFinite(version) || version <= 0) { contents.unsafe = true; continue; }
       const state = source.state();
       if (!['LineToolHorzLine', 'LineToolHorzRay'].includes(state?.type) || state.state?.symbol !== symbol) continue;
+      const label = String(state.state.text || '').slice(0, 256);
+      const hidden = state.state.visible === false;
       contents.ids.add(source.id());
+      if (state.sharingMode === 2) contents.sharedIds?.add(source.id());
       sources.push([source.id(), { symbol, serverUpdateTime: version, state: {
         type: state.type, points: (state.points || []).slice(0, 1).map(point => ({
           time_t: point.time_t, interval: point.interval, offset: point.offset, price: point.price
-        })), state: { linecolor: state.state.linecolor, text: String(state.state.text || '').slice(0, 256) }
+        })), state: { linecolor: state.state.linecolor, text: label, ...(hidden ? { visible: false } : {}) }
       } }]);
       const point = state.points?.[0];
-      if (point && Number(point.offset || 0) === 0) addAnchor(symbol, point.interval, point.time_t);
+      if ((!hidden || label.startsWith('ISCC NY OR | ')) && point && Number(point.offset || 0) === 0)
+        addAnchor(symbol, point.interval, point.time_t);
       if (sources.length >= 2000) { if (inventory) inventory.complete = false; break; }
     }
     if (sources.length >= 2000) break;
@@ -186,7 +202,7 @@ function snapshotCandlePage(makeWindowReader = candleWindowReader, options = {})
       }
     }
     series.push({ event: 'candle_bars', symbol, interval, bars: values, windows });
-    const api = wanted.size && window.TradingViewApi?.chart?.(widgetIndex);
+    const api = wanted.size && chartApi?.chart?.(widgetIndex);
     if (api?._chartWidget === widget) {
       const readEnd = makeWindowReader(api, main.symbolInfo());
       const byTime = selective ? new Map(values.map(value => [value[0], value])) : null;
@@ -204,6 +220,7 @@ function snapshotCandlePage(makeWindowReader = candleWindowReader, options = {})
   if (inventory) {
     inventory.symbols = [...inventories.values()].map(value => ({ symbol: value.symbol, ids: [...value.ids],
       complete: value.complete && !value.unsafe,
+      ...(value.sharedIds && { sharedIds: [...value.sharedIds] }),
       ...(!value.unsafe && value.pendingSaveIds.size ? { pendingSaveIds: [...value.pendingSaveIds] } : {}) }));
     snapshot.inventory = inventory;
   }
@@ -217,9 +234,28 @@ function snapshotCandlePage(makeWindowReader = candleWindowReader, options = {})
   return options.ack === token ? { unchanged: true, token } : { ...snapshot, token };
 }
 
+function reloadSharedDrawings(scope, symbols) {
+  const { hostname, pathname } = window.location;
+  const collection = window._exposed_chartWidgetCollection;
+  const count = window.TradingViewApi?.chartsCount?.();
+  if (!['tradingview.com', 'ru.tradingview.com'].includes(hostname) || pathname.split('/')[1] !== 'chart'
+    || pathname.split('/')[2] !== scope || collection?._loadingContent === true || collection?.readOnly?.() === true
+    || !Number.isInteger(count) || count < 1 || count > 16) return false;
+  const widgets = collection?.getAll?.().slice(0, count).filter(widget => symbols.includes(widget.model?.()?.mainSeries?.()?.symbol?.()));
+  if (!widgets?.length || widgets.some(widget => widget._inLoadingState === true || widget.isReady?.() !== true
+    || widget.model().mainSeries().isLoading())) return false;
+  const synchronizers = new Set(widgets.map(widget => widget.lineToolsSynchronizer?.()));
+  if ([...synchronizers].some(sync => typeof sync?.reloadAllLineTools !== 'function'
+    || sync.hasPendingSaveRequests?.() !== false || sync.hasPendingLoadRequests?.() !== false)) return false;
+  // Let TradingView fetch the saved drawings. Never apply a stale tab's
+  // deletion to another document or save an edit on the user's behalf.
+  for (const sync of synchronizers) sync.reloadAllLineTools();
+  return true;
+}
+
 async function readCandleHistory(anchor, makeWindowReader = candleWindowReader) {
-  // A separate bounded data session never changes a chart, its subscriptions,
-  // drawings, timeframe or visible range. Always destroy it, including errors.
+  // The temporary data session shares the page's WebSocket. The caller runs
+  // this only on a background chart outside the configured source layouts.
   if(!anchor || !/^[A-Z0-9_]+:[A-Z0-9_.!-]+$/.test(anchor.symbol || '')
     || !/^(?:M(?:1|2|3|4|5|6|10|12|15|20|30)|H(?:1|2|3|4|6|8|12)|D1|W1|MN1)$/.test(anchor.interval || '')
     || !Number.isSafeInteger(anchor.time) || anchor.time<=0)return null;
@@ -270,4 +306,41 @@ async function readCandleHistory(anchor, makeWindowReader = candleWindowReader) 
   } finally {clearTimeout(timer);session?.destroy();}
 }
 
-module.exports = { snapshotCandlePage, candleWindowReader, readCandleHistory };
+async function readHistoryFromBackground(charts, pinned, layoutOf, evaluate, anchor, expression, signal) {
+  for (const target of charts) {
+    if (signal.aborted || pinned.has(layoutOf(target))) continue;
+    const result = await evaluate(target.webSocketDebuggerUrl, `(async () => {
+      if (document.visibilityState !== 'hidden') return { skipped: true };
+      return { series: await (${expression})(${JSON.stringify(anchor)}) };
+    })()`, { signal });
+    if (!result?.skipped) return result?.series ?? null;
+  }
+  return null;
+}
+
+function mergeLayoutInventories(scope, inventories) {
+  const symbols = new Map();
+  for (const inventory of inventories) {
+    if (inventory?.scope !== scope || inventory.complete !== true || !Array.isArray(inventory.symbols)) {
+      return { scope, complete: false, symbols: [] };
+    }
+    for (const entry of inventory.symbols) {
+      const merged = symbols.get(entry.symbol) || { symbol: entry.symbol, ids: new Set(),
+        complete: true, unsafe: false, pendingSaveIds: new Set() };
+      for (const id of entry.ids) merged.ids.add(id);
+      if (entry.complete !== true) {
+        merged.complete = false;
+        if (entry.pendingSaveIds?.length) {
+          for (const id of entry.pendingSaveIds) merged.pendingSaveIds.add(id);
+        } else merged.unsafe = true;
+      }
+      symbols.set(entry.symbol, merged);
+    }
+  }
+  return { scope, complete: true, symbols: [...symbols.values()].map(entry => ({
+    symbol: entry.symbol, ids: [...entry.ids], complete: entry.complete,
+    ...(!entry.unsafe && entry.pendingSaveIds.size ? { pendingSaveIds: [...entry.pendingSaveIds] } : {})
+  })) };
+}
+
+module.exports = { snapshotCandlePage, candleWindowReader, readCandleHistory, readHistoryFromBackground, mergeLayoutInventories };

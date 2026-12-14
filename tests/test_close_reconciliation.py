@@ -3,16 +3,78 @@ import copy
 import json
 import os
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_entry_independence as independent
 import test_hybrid_protection as legacy
-from chunk_entry import CLOSE_PROOF_RECHECK_SECONDS, native_parent_close_id
+from chunk_entry import CLOSE_PROOF_RECHECK_SECONDS, ChunkEntries, CloseHistoryPending, native_parent_close_id
 
 
 class CloseReconciliationTests(unittest.TestCase):
+    def proof_engine(self, read):
+        engine = object.__new__(ChunkEntries)
+        engine.bridge = SimpleNamespace(config={'server': 'fixture'})
+        engine._owned_close_view = read
+        return engine
+
+    def test_early_exit_confirmation_slots(self):
+        for ready, expected in ((.01,.025), (.07,.085), (.15,.16), (.22,.235)):
+            now = 0.
+            def sleep(delay):
+                nonlocal now
+                now += delay
+            def read(*args, **kwargs):
+                if now < ready:
+                    raise CloseHistoryPending('Awaiting history')
+                self.assertTrue(kwargs['exact_exit'])
+                return [dict(ticket='12', status='closed')]
+            with patch('async_parent_close.time', SimpleNamespace(monotonic=lambda:now, sleep=sleep)):
+                self.proof_engine(read)._confirm_account_full_close('close-proof', {'symbol':'USTEC'},
+                    {}, '900000004', {'12'}, {'98'}, None)
+            self.assertAlmostEqual(now, expected)
+
+    def test_full_exit_after_550ms_rechecks_only_the_owned_close(self):
+        now = 0.
+        def sleep(delay):
+            nonlocal now
+            now += delay
+        def read(*args, **kwargs):
+            if now:
+                self.assertTrue(kwargs['exact_exit'])
+                self.assertEqual(kwargs['close_control_id'], 'delayed-close')
+            return [dict(ticket='12', status='open' if now < .55 else 'closed')]
+        engine = self.proof_engine(read)
+        with patch('async_parent_close.time', SimpleNamespace(monotonic=lambda:now, sleep=sleep)):
+            result = ChunkEntries._confirm_account_full_close(engine, 'delayed-close', {'symbol':'SPX500'},
+                {}, '900000001', {'12'}, {'98'}, None)
+        self.assertEqual(result[0]['status'], 'closed')
+        self.assertAlmostEqual(now, .75)
+
+    def test_exact_exit_is_confirmed_between_previous_retry_slots(self):
+        now = 0.
+
+        def sleep(delay):
+            nonlocal now
+            now += delay
+
+        def read(*args, **kwargs):
+            if now < .18:
+                raise CloseHistoryPending('Closing deal history has not arrived')
+            self.assertTrue(kwargs['exact_exit'])
+            self.assertEqual(kwargs['close_control_id'], 'close-proof')
+            return [{'ticket': '12', 'status': 'closed'}]
+
+        engine = self.proof_engine(read)
+        clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+        with patch('async_parent_close.time', clock):
+            after = ChunkEntries._confirm_account_full_close(engine, 'close-proof', {'symbol': 'USTEC'}, {},
+                                                              '900000002', {'12'}, {'98'}, None)
+        self.assertEqual(after, [{'ticket': '12', 'status': 'closed'}])
+        self.assertAlmostEqual(now, .20)
+
     def independent_parent(self):
         case = independent.EntryIndependenceTests()
         self.addCleanup(case.doCleanups)
@@ -52,8 +114,10 @@ class CloseReconciliationTests(unittest.TestCase):
             reply.price = 0
             return reply
 
-        def delayed_history(*args, **kwargs):
-            return tuple(row for row in history(*args, **kwargs) if ready or row.entry==0)
+        def delayed_history(*args, ticket=None, **kwargs):
+            rows = history(*args, **kwargs) if ticket is None else tuple(
+                row for row in native.history_deals if getattr(row, 'order', None)==ticket)
+            return tuple(row for row in rows if ready or row.entry==0)
 
         def release():
             nonlocal ready
@@ -120,6 +184,7 @@ class CloseReconciliationTests(unittest.TestCase):
 
         f, root = self.independent_parent()
         workers = self.async_terminal_fixture(f, root)
+        self.delay_close_history(f.natives[1])()
         command = f.close_command(id='async-parent-close')
         submissions = {}
 
@@ -141,6 +206,9 @@ class CloseReconciliationTests(unittest.TestCase):
             for index in reversed(range(len(requests))):
                 req = requests[index]
                 reply = native.order_send(req)
+                if account == 900000001:
+                    reply.order = 90000 + index
+                    native.history_deals[-1].order = reply.order
                 rows.append(f"{req['position']}\t1\t10009\t{reply.order}\t{reply.volume}\t{reply.price}\t{index * .4}")
             (folder / (batch + '.reply')).write_text('\n'.join(rows) + '\n')
 
@@ -152,6 +220,8 @@ class CloseReconciliationTests(unittest.TestCase):
                 self.assertEqual(len(response['positions']), len(submissions[int(account)]))
                 self.assertEqual(response['closeTiming']['batchDispatchSpreadMs'], .8)
                 self.assertNotIn('orderCommandMs', response['closeTiming'])
+            self.assertTrue(all(row.get('fillPriceSource') == 'broker-deal-history' and row['fillPrice'] > 0
+                                for row in result['accountResults']['900000001']['positions']))
             self.assertEqual(f.engine.close_position(command)['result'], result)
             self.assertEqual(dispatched.call_count, 2)
 
@@ -203,18 +273,22 @@ class CloseReconciliationTests(unittest.TestCase):
             response = f.engine.close_position(command)
         result, entry = response['result'], response['entry']
         self.assertEqual(result['status'], 'ok', result)
-        self.assertEqual([(row['status'],row['retcode'],row['fillPrice']) for row in result['accountResults'][account]['positions']],
-                         [('ok',10009,0)]*3)
+        recovered = result['accountResults'][account]['positions']
+        self.assertEqual([(row['status'],row['retcode'],row['fillPriceSource']) for row in recovered],
+                         [('ok',10009,'broker-deal-history')]*3)
+        self.assertEqual([row['fillPrice'] for row in recovered], [next(
+            deal.price for deal in f.natives[1].history_deals if str(deal.order)==row['providerOrderId']) for row in recovered])
         self.assertEqual(stale_reads, [closes[-1]]*2)
         self.assertEqual(len(set(closes)), 3)
-        self.assertEqual([call.kwargs.get('exact_exit',False) for call in view.call_args_list], [False,False,True,True,False])
+        self.assertEqual([call.kwargs.get('exact_exit',False) for call in view.call_args_list], [False,False,True,True])
         self.assertTrue(entry['positionsClosed'])
         self.assertNotIn('closurePending', entry['accounts'][account])
         for outcome in result['accountResults'].values():
             for stage in ('queueMs', 'accountMs'):
                 self.assertGreaterEqual(outcome['coordinatorTiming'][stage], 0)
-            for stage in ('orderCommandMs', 'mt5Ms', 'proofMs', 'finalProofMs'):
+            for stage in ('orderCommandMs', 'mt5Ms', 'proofMs', 'proofReadMs', 'proofWaitMs', 'priceRecoveryMs'):
                 self.assertGreaterEqual(outcome['closeTiming'][stage], 0)
+        self.assertEqual(result['accountResults'][account]['closeTiming']['proofReads'], 3)
         counts = [len(native.sent) for native in f.natives]
         self.assertEqual(root.receipt(command['id'])['result'], result)
         self.assertEqual(f.engine.close_position(command)['result'], result)
@@ -291,6 +365,72 @@ class CloseReconciliationTests(unittest.TestCase):
         for watch in watches:
             self.assertEqual({(row['account'],row['positionTicket']) for row in watch},
                              {(account,str(ticket)) for ticket in closes})
+
+    def test_matching_transaction_hint_triggers_proof_and_recovers_zero_prices(self):
+        from async_parent_close import FILL_HINT_SLOTS, pending_fill_hints, terminal_folder
+
+        f, _ = self.independent_parent()
+        native, account = f.natives[1], '900000001'
+        release = self.delay_close_history(native)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        native.terminal_info = lambda: SimpleNamespace(data_path=directory.name, connected=True)
+        server = native.account.server
+        folder = terminal_folder(directory.name, account)
+        folder.mkdir(parents=True)
+        marker = folder/'ready'
+        marker.write_text(f'2\t{account}\t{server}\n')
+        os.utime(marker, (f.now, f.now))
+        send, closes = native.order_send, []
+
+        def close_and_publish(request):
+            reply = send(request)
+            if request['action']==native.TRADE_ACTION_DEAL and 'position' in request:
+                closes.append(request['position'])
+                reply.order = 90000+len(closes)
+                deal = native.history_deals[-1]
+                deal.order, deal.price = reply.order, 25012.75
+                hint = folder/f'fill-{reply.order % FILL_HINT_SLOTS}.hint'
+                hint.write_text(f'1\t{account}\t{server}\t{request["symbol"]}\t{reply.order}\t{deal.ticket}\n')
+                os.utime(hint, (f.now, f.now))
+            return reply
+
+        def expose_deals_on_hint(*args):
+            hints = pending_fill_hints(*args)
+            if hints:
+                release()
+            return hints
+
+        native.order_send = close_and_publish
+        shard = f.engine.shards[account]
+        shard.bridge.config['entryAsyncClose'] = False
+        with patch('async_parent_close.pending_fill_hints',side_effect=expose_deals_on_hint) as read_hints, \
+                patch('chunk_entry.CLOSE_PROOF_RECHECK_SECONDS',(.2,.3,.4)), \
+                patch.object(shard,'_owned_close_view',wraps=shard._owned_close_view) as view:
+            result = f.engine.close_position(f.close_command(id='transaction-close'))['result']
+        self.assertEqual(result['status'],'ok',result)
+        self.assertEqual(read_hints.call_count,1)
+        self.assertEqual([call.kwargs.get('exact_exit',False) for call in view.call_args_list], [False,False,True])
+        self.assertEqual(len(set(closes)),3)
+        self.assertEqual([row['fillPrice'] for row in result['accountResults'][account]['positions']], [25012.75]*3)
+
+    def test_exit_price_requires_exact_order_position_and_volume(self):
+        f, _ = self.independent_parent()
+        native, bridge = f.natives[1], f.bridges[1]
+        position = native.positions[0]
+        rows = [SimpleNamespace(ticket=41,order=90001,position_id=position.ticket,symbol=position.symbol,
+                                entry=1,type=1-position.type,volume=.2,price=25010.),
+                SimpleNamespace(ticket=42,order=90001,position_id=position.ticket,symbol=position.symbol,
+                                entry=1,type=1-position.type,volume=.1,price=25013.)]
+        native.history_deals_get = lambda **_: tuple(rows)
+        target = ('90001',str(position.ticket),.3)
+        self.assertAlmostEqual(bridge.entry_close_prices(position.symbol,'buy',[target])['prices']['90001'],25011.)
+        for field,value in (('order',90002),('position_id',999),('volume',.05),('ticket',rows[0].ticket),('entry',0)):
+            with self.subTest(field=field):
+                previous = getattr(rows[1],field)
+                setattr(rows[1],field,value)
+                self.assertEqual(bridge.entry_close_prices(position.symbol,'buy',[target])['prices'],{})
+                setattr(rows[1],field,previous)
 
     def test_three_native_successes_with_zero_price_wait_for_exact_delayed_exit_history(self):
         f, root = self.independent_parent()

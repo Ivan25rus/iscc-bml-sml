@@ -6,13 +6,37 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_isolated_entry_engines as isolated
-from chunk_entry import IsolatedEntries, primary_balance_risk_sizing
+from chunk_entry import ChunkEntries, IsolatedEntries, primary_balance_risk_sizing
 
 
 class MarketFirstEntryTests(unittest.TestCase):
     make = isolated.IsolatedEngineTests.make
     until = isolated.IsolatedEngineTests.until
 
+
+    def test_single_order_gold_rejects_volume_above_broker_maximum(self):
+        native = SimpleNamespace(login=900000003, balance=120000.)
+        metadata = dict(tickSize=.01, contractSize=1, quantityStep=1, minQty=1, maxQty=133)
+        request = dict(account='900000003', percent=.25, pointValue=1, maxLot=0, singleOrder=True,
+                       quantityStep=1, minQty=1, maxQty=133)
+        payload = dict(symbol='XAUUSD', side='buy', entryMode='side-zone', trigger=3636.71, zoneRadius=.5,
+                       sl=3635.21, tickSize=.01, stopMode='level', chunkPercent=100, primaryRiskRequest=request)
+        with self.assertRaisesRegex(ValueError, 'exceeds the maximum for one order'):
+            primary_balance_risk_sizing(payload, native, metadata)
+
+    def test_single_order_gold_never_sends_a_smaller_part_or_tops_up_a_partial(self):
+        account = '900000003'
+        details = dict(targetVolume=134, filledVolume=0)
+        state = dict(primaryRiskSizing=dict(singleOrder=True, account=account),
+                     accounts={account: details, '900000005': {}})
+        payload = dict(initialSizingOnly=True)
+        def volume(account, requested):
+            return ChunkEntries._priority_volume(None, payload, state, account, 'market', 3636.71, requested)
+        self.assertEqual(volume(account, 134), 134)
+        self.assertEqual(volume(account, 100), 0)
+        details['filledVolume'] = 100
+        self.assertEqual(volume(account, 34), 0)
+        self.assertEqual(volume('900000005', 34), 34)
 
 
     def test_gold_primary_without_override_respects_broker_maximum_and_explicit_max_lot(self):
@@ -202,12 +226,12 @@ class MarketFirstEntryTests(unittest.TestCase):
                     shard = f.engine._shard('900000002')
                     save = shard._save
 
-                    def race(payload, request):
+                    def race(payload, request, timing=None):
                         guards.append(payload['type'])
                         if len(guards) == 1:
                             f.quote(native, outside if original == 'market' else inside)
                             native.tick.time = time.time()
-                        return guard(payload, request)
+                        return guard(payload, request, timing)
 
                     def observe(*args):
                         if len(guards) == 1:
@@ -337,7 +361,7 @@ class MarketFirstEntryTests(unittest.TestCase):
 
     def test_unselected_or_invalid_account_part_is_rejected_before_any_opening(self):
         f = self.make()
-        for policies in ({'143123':50}, {'900000001':False}, {'900000001':101}):
+        for policies in ({'800000018':50}, {'900000001':False}, {'900000001':101}):
             with self.subTest(policies=policies), self.assertRaises(ValueError):
                 f.engine.arm(dict(f.payload, accountChunkPercents=policies))
         self.assertTrue(all(not native.sent for native in f.natives))

@@ -78,6 +78,11 @@ class EntryCloseOptimizationTests(unittest.TestCase):
             worker.start()
             try:
                 self.assertTrue(entered.wait(3));self.until(lambda:not f.natives[1].positions)
+                def peer_confirmed():
+                    entries=f.engine.entry_events(-1, timeout=0)['entries']
+                    row=next(entry for entry in entries if entry['id']==f.payload['id'])
+                    return row['accounts']['900000001'].get('positionsClosed') is True and not row.get('positionsClosed')
+                self.until(peer_confirmed)
                 self.assertTrue(f.natives[0].positions)
                 self.assertTrue(f.engine.shards['900000002']._protecting(f.payload['id']))
                 self.assertFalse(f.engine._protecting(f.payload['id']))
@@ -97,9 +102,27 @@ class EntryCloseOptimizationTests(unittest.TestCase):
         self.assertEqual(result['status'],'ok',result)
         send=next(i for i,(method,args) in enumerate(calls) if method=='execute' and args[0]=='close')
         preflight=calls[:send]
-        self.assertEqual([method for method,_ in preflight],['entry_management'])
+        # On a test terminal without the expert, eligibility is checked once
+        # and the same account falls back to its synchronous native close.
+        self.assertEqual([method for method,_ in preflight],['entry_management','entry_close_batch'])
         self.assertTrue(preflight[0][1][1])
         self.assertEqual(calls[send][1][1]['expectedVolume'],f.payload['chunkVolume'])
+
+    def test_full_close_saves_one_root_outcome_after_durable_account_receipts(self):
+        f=self.make(); command=self.command(f); statements=[]
+        f.engine.storage.db.set_trace_callback(statements.append)
+        try:
+            response=f.engine.close_position(command)
+        finally:
+            f.engine.storage.db.set_trace_callback(None)
+        self.assertEqual(response['result']['status'],'ok',response)
+        self.assertEqual(sum(line.startswith('UPDATE chunk_entry_closures SET result=') for line in statements),1)
+        timing=response['serverTiming']['closeCoordinator']
+        self.assertTrue({'intentCommitMs','fanoutMs','receiptCommitMs','projectionMs'}<=timing.keys())
+        for account,value in response['result']['accountResults'].items():
+            receipt=f.engine.shards[account]._closure_receipt(value['controlId'])
+            self.assertEqual(receipt[1]['status'],'ok')
+        self.assertEqual(f.engine.close_position(command)['result'],response['result'])
 
     def test_unknown_primary_stops_its_account_but_peer_finishes_without_replay(self):
         f=self.make();f.natives[0].close_unknown=f.natives[0].close_apply_then_unknown=True

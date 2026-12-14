@@ -1,6 +1,6 @@
 const {closeVolumes}=require('./sizing');
 const {timingLines}=require('./timings');
-const {EXACT_PROTECTION_CAPABILITY,PARENT_PARTIAL_CAPABILITY}=require('./entryControlState');
+const {EXACT_PROTECTION_CAPABILITY,PARENT_PARTIAL_CAPABILITY,entryClosePrices}=require('./entryControlState');
 const {parentClosePreview}=require('./parentClosePreview');
 const {protectionReceiptView}=require('./protectionReceiptView');
 const {normalizeTarget,matchesTarget}=require('./managementTarget');
@@ -22,11 +22,12 @@ function peerProtectionTarget(data,wanted) {
   }
   return null;
 }
-function accountControlDetails(result) {
+function accountControlDetails(result, prices) {
   const labels={ok:'подтверждено',rejected:'отклонено',unknown:'ожидает подтверждения'};
   return Object.entries(result.accountResults || {}).map(([account,outcome])=>{
     const label=outcome.noPosition===true ? 'нет позиции' : labels[outcome.status] || outcome.status;
-    return `${account}: ${label}${outcome.status!=='ok' && outcome.reason ? ` (${outcome.reason})` : ''}`;
+    const price=prices?.[account] ? `, цена выхода ${prices[account]}` : '';
+    return `${account}: ${label}${price}${outcome.status!=='ok' && outcome.reason ? ` (${outcome.reason})` : ''}`;
   }).join(' · ');
 }
 function mountManagement(ipc, toolbar, {getInstrumentInfo=()=>null,partialClose=true,priceClose=true}={}) {
@@ -164,8 +165,9 @@ function mountManagement(ipc, toolbar, {getInstrumentInfo=()=>null,partialClose=
     accounts.style.cssText='max-width:100%;min-width:0';select.style.padding='6px';
     const section=(text)=>{const block=make('div');block.className='mt5-section';const heading=document.createElement('strong');heading.textContent=text;block.append(heading);return block;};
     const protection=section('Стоп и тейк');fields.className='mt5-fields mt5-protection-fields';fields.removeAttribute('style');
-    const chart=require('./protectionChart').createProtectionChart({document,onHistoryRetry:()=>{
-      const row=target();if(row?.__isPosition){minuteHistory.retry(row.symbol);buttons();}
+    const {createProtectionChart,protectionPriceBasis}=require('./protectionChart');
+    const chart=createProtectionChart({document,onHistoryRetry:()=>{
+      chartHistory(target(),true);buttons();
     },onEdit:(key,value)=>{
       if(modify.disabled || !target()?.__isPosition)return;
       const field=key==='partialTp'?takePrice:key==='sl'?sl:tp;field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));
@@ -197,17 +199,19 @@ function mountManagement(ipc, toolbar, {getInstrumentInfo=()=>null,partialClose=
     const dirty=new Set();
     let readPromise=null,breakeven=false,observedAt=0,commandGeneration=0,previousTake='',commandBusy=false,cachedDisplay=false;
     let nativeObservedAt,lastProtectionReceipt=null;
-    const minuteHistory=require('./minuteHistory').createMinuteHistory({load:symbol=>ipc.invoke('mt5-vps:minute-bars',symbol),
+    const minuteHistory=require('./minuteHistory').createMinuteHistory({load:(symbol,basis)=>ipc.invoke('mt5-vps:minute-bars',symbol,basis),
       changed:()=>{if(dialog.open)buttons();}});
-    function chartHistory(row) {
+    function chartHistory(row,force=false) {
       if(!dialog.open || document.hidden || !row?.__isPosition)return {data:null,loading:false,error:''};
-      return minuteHistory.get(row.symbol,{enabled:capabilities.includes('minute-chart-bars-v1')});
+      const basis=protectionPriceBasis(row.type);
+      const enabled=capabilities.includes('minute-chart-bars-v1') && (basis==='bid' || capabilities.includes('minute-chart-ask-v1'));
+      return minuteHistory.get(row.symbol,{basis,enabled,force});
     }
     const quoteHandler=(_event,snapshot)=>{
       const row=target();
       if(!dialog.open || document.hidden || snapshot?.provider!=='mt5-vps' || snapshot.symbol!==row?.symbol)return;
       const at=Number(snapshot.quote?.utcTime)*1000;
-      if(Number.isFinite(at) && Math.abs(Date.now()-at)<=1500)chart.quote({bid:snapshot.quote?.bid,at});
+      if(Number.isFinite(at) && Math.abs(Date.now()-at)<=1500)chart.quote({bid:snapshot.quote?.bid,ask:snapshot.quote?.ask,at});
     };
     ipc.on?.('instrument:updated',quoteHandler);
     let closePreviewKey=null,historyKey=null,conditionsKey=null;
@@ -582,7 +586,7 @@ function mountManagement(ipc, toolbar, {getInstrumentInfo=()=>null,partialClose=
               : `${account}: закрыто ${Number(value.filledVolume).toLocaleString('ru-RU',{maximumFractionDigits:8})} л. · остаток ${Number(value.remainingVolume).toLocaleString('ru-RU',{maximumFractionDigits:8})} л.`).join(' · ') : '';
         const resultText=partlyProtected ? 'MT5 подтвердил изменение защиты на части счетов.'
           : result.status === 'ok' ? (closedPart || (wholeTake ? (extra.take.operation==='arm'?'Частичный тейк сохранён на VPS. SL и обычный TP сохранены.':'Частичный тейк отменён.') : action==='schedule-close' ? 'Условие сохранено на VPS.' : action==='cancel-close' ? 'Условие отменено.' : 'MT5 подтвердил выполнение.')) : `${result.status === 'unknown' ? 'Результат неизвестен. Повтор заблокирован.' : 'Команда отклонена.'} ${result.reason || ''}`;
-        const accountText=closedPart ? '' : accountControlDetails(result);
+        const accountText=closedPart ? '' : accountControlDetails(result, action==='entry-close' ? entryClosePrices(result) : null);
         showMessage([resultText,accountText].filter(Boolean).join(' '),partlyProtected?'Частично подтверждено':result.status==='ok'?'Готово':result.status==='unknown'?'Проверка':'Ошибка');
         speed.textContent=timingLines(result).join('\n');
         // Without fresh prices in the receipt, keep displaying the edited

@@ -38,6 +38,7 @@ function createLevelSync({levelTrack,getAdapter,getMobileProfile,isBusy=()=>fals
   sessionId=randomUUID(),setTimer=setInterval,clearTimer=clearInterval,onState=()=>{}}={}) {
   if(typeof levelTrack?.snapshot!=='function')throw Error('LT source required');
   let closed=false,pending=false,sequence=0,lastSentAt=0,lastFingerprint='',retryAt=0;
+  let changeQueued=false,changedWhilePending=false;
   let lastAdapter,mobileSupported=false,mobileProfile,mobileDirty=true,confirmedProfileId=null,profileRetryAt=0;
   let state={status:'waiting',reason:'Ожидаем поддержку синхронизации LT на VPS'};
   function publish(next){state={...state,...next};try{onState({...state});}catch{}}
@@ -83,14 +84,25 @@ function createLevelSync({levelTrack,getAdapter,getMobileProfile,isBusy=()=>fals
         mobileProfileError:profileFailed ? 'VPS не подтвердил настройки мобильной ИСКК' : null});
     }catch(error){
       if(!closed){retryAt=clock()+5000;publish({status:'error',reason:'Синхронизация LT: '+error.message});}
-    }finally{pending=false;}
+    }finally{
+      pending=false;
+      if(changedWhilePending){changedWhilePending=false;queuePublication();}
+    }
   }
-  // Read the existing local list once a second, without subscribing to quote
-  // events or forcing hidden desktop windows to construct state notifications.
+  function queuePublication(){
+    if(closed)return;
+    if(pending){changedWhilePending=true;return;}
+    if(changeQueued)return;
+    changeQueued=true;
+    queueMicrotask(()=>{changeQueued=false;void flush();});
+  }
+  // Configuration changes wake the publisher. Keep the existing timer for
+  // retries, heartbeats and transport availability, independent of quote events.
+  const unsubscribe=levelTrack.on?.('config',queuePublication);
   const timer=setTimer(()=>{void flush();},1000);timer.unref?.();
   void flush();
   return {flush,invalidateMobileProfile(){mobileDirty=true;profileRetryAt=0;},snapshot:()=>({...state,confirmedProfileId}),
-    stop(){if(closed)return;closed=true;clearTimer(timer);}};
+    stop(){if(closed)return;closed=true;unsubscribe?.();clearTimer(timer);}};
 }
 
 module.exports={CAPABILITY,SCHEMA,LEASE_MS,HEARTBEAT_MS,publicationTime,projectGroups,createLevelSync};

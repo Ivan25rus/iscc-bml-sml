@@ -521,14 +521,14 @@ class IsolatedEngineTests(unittest.TestCase):
                         entry=0, volume=amount, reason=0))
                     native.observe('partial-limit')
 
-                def slip_before_support(payload, request):
+                def slip_before_support(payload, request, timing=None):
                     if payload['type'] == 'limit' and not tickets:
                         f.quote(native, edge-.5)
                     elif (retcode == 10033 and payload['type'] == 'market' and payload['entryGuard']['positions']
                           and not guard_fill):
                         partial_fill(native.orders[0], .15)
                         guard_fill.append(True)
-                    return guard(payload, request)
+                    return guard(payload, request, timing)
 
                 def refuse_supplement(request):
                     if request['action'] != native.TRADE_ACTION_PENDING:
@@ -589,13 +589,13 @@ class IsolatedEngineTests(unittest.TestCase):
                 guard, send = f.primary.guard_chunk_request, native.order_send
                 tickets = []
 
-                def move_quote_before_support(payload, request):
+                def move_quote_before_support(payload, request, timing=None):
                     if payload['type'] == 'limit' and not tickets:
                         f.quote(native, edge+direction*.5)
                     elif (outcome == 'return-before-top-up' and payload['type'] == 'limit'
                           and not payload['entryGuard'].get('supportReprice')):
                         f.quote(native, edge-direction*2.6)
-                    return guard(payload, request)
+                    return guard(payload, request, timing)
 
                 def fill_limit(order):
                     native.orders.remove(order)
@@ -920,6 +920,24 @@ class IsolatedEngineTests(unittest.TestCase):
         after=f.state()
         self.assertEqual(after['phase'],'completed')
         self.assertEqual(after['children'],before['children'])
+
+    def test_definite_admission_refusals_survive_restart_on_all_accounts(self):
+        from chunk_entry import AccountPlanEntries
+        f = self.make()
+        reasons = {'900000002': 'Daily risk cap on primary', '900000001': 'Daily risk cap on follower'}
+        def refuse(engine, *_args, **_kwargs):
+            raise ValueError(reasons[engine.account_id])
+        with patch.object(AccountPlanEntries, 'arm', refuse):
+            f.engine.arm(f.payload)
+            self.until(f, lambda state: state['phase']=='stopped')
+            f.engine._drain_lanes(f.payload['id'])
+        f.engine.close()
+        f.engine = IsolatedEntries(f.primary)
+        f.primary.chunk_entries = f.engine
+        self.addCleanup(f.engine.close)
+        self.assertEqual({account: row['entryReason'] for account, row in f.state()['accounts'].items()}, reasons)
+        self.assertEqual(f.state()['positionLifecycle'], 'closed')
+        self.assertFalse(any(native.sent for native in f.natives))
 
     def test_restart_reconciles_passive_opening_with_stale_standalone_lane_phase(self):
         f = self.make()

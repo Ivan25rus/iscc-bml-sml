@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "0.4.3",
+  "version": "0.4.4",
   "kind": "iscc-bml-sml-integration-kit",
   "receiverVersion": 39,
   "executionPolicy": "hybrid-market-limit-v1",

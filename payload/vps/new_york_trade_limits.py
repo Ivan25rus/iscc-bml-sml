@@ -1,3 +1,4 @@
+from itertools import accumulate
 """Opening-only limits for the New York trading day."""
 import json
 import math
@@ -101,33 +102,56 @@ class SessionEntries:
             self.storage.db.execute('DELETE FROM direct_opening_slots WHERE id=?', (identifier,))
 
 
-def daily_pnl(mt5, deals, balance):
-    movements, trading = [], []
-    credit = getattr(mt5, 'DEAL_TYPE_CREDIT', 3)
+def daily_pnl(mt5, deals, balance, *, credit=None):
+    movements, trading, credit_movements = [], [], []
+    credit_type = getattr(mt5, 'DEAL_TYPE_CREDIT', 3)
     cash_types = {getattr(mt5, 'DEAL_TYPE_' + name, default) for name, default in (
         ('BALANCE', 2), ('CORRECTION', 5), ('BONUS', 6))}
-    for deal in deals:
-        if deal.type == credit:
-            continue  # MT5 reports credit independently from the balance.
+    def deal_order(deal):
+        return (getattr(deal, 'time_msc', 0) or getattr(deal, 'time', 0) * 1000,
+                getattr(deal, 'ticket', 0))
+
+    for deal in sorted(deals, key=deal_order):
+        if deal.type == credit_type and credit is None:
+            continue
         net = math.fsum(getattr(deal, field, 0.) for field in ('profit', 'commission', 'swap', 'fee'))
         if not math.isfinite(net):
             raise ValueError('Дневной риск: некорректная сумма в истории MT5')
+        if deal.type == credit_type:
+            credit_movements.append(net)
+            continue
         movements.append(net)
         if deal.type not in cash_types:
             trading.append(net)
     start_balance = balance - math.fsum(movements)
+    if credit is not None:
+        # MT5 keeps credit apart from balance. Reconstruct both at the same
+        # boundary so credit granted today cannot increase today's loss limit.
+        start_credit = credit - math.fsum(credit_movements)
+        if not math.isfinite(start_credit) or start_credit < -1e-8:
+            raise ValueError('Дневной риск: не подтверждён кредит MT5 на начало дня')
+        start_balance = math.fsum((start_balance, max(0., start_credit)))
     if not math.isfinite(start_balance) or start_balance <= 0:
         raise ValueError('Дневной риск: не подтверждён баланс на начало дня')
-    return start_balance, math.fsum(trading)
+    realized = math.fsum(trading)
+    # Compute the high from deal-by-deal realized P&L. Cash transfers
+    # and credit changes must not create or erase trading drawdown.
+    peak_profit = max(realized, max(accumulate(trading, initial=0.)))
+    return start_balance, realized, peak_profit
 
 
-def check_daily_budget(start_balance, realized, exposure, requested, *, account=None):
+def check_daily_budget(start_balance, realized, exposure, requested, *, account=None, peak_profit=None):
     if not (math.isfinite(exposure) and exposure >= 0 and math.isfinite(requested) and requested > 0):
         raise ValueError('Дневной риск: не подтверждён риск нового входа или открытых позиций')
     if not math.isfinite(start_balance) or start_balance <= 0 or not math.isfinite(realized):
         raise ValueError('Дневной риск: не подтверждены баланс или результат')
-    fraction = DAILY_LOSS_FRACTION_BY_ACCOUNT.get(str(account), DAILY_LOSS_FRACTION)
-    available = start_balance * fraction + realized - exposure
+    fraction = DAILY_LOSS_FRACTION_BY_ACCOUNT.get(str(account))
+    if fraction is None:
+        fraction = DAILY_LOSS_FRACTION
+        peak_profit = 0.
+    elif peak_profit is None or not math.isfinite(peak_profit) or peak_profit < max(0., realized):
+        raise ValueError('Дневной риск: не подтверждён максимальный баланс за день')
+    available = (start_balance + peak_profit) * fraction + realized - peak_profit - exposure
     if requested > available + 1e-8:
         percent = f'{fraction:.1%}'.replace('.', ',')
         raise ValueError(f'Дневной риск {percent}: доступно {max(0., available):.2f}, вход требует {requested:.2f} в валюте счёта')

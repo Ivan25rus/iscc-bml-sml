@@ -22,6 +22,7 @@ from decimal import Decimal, ROUND_FLOOR, ROUND_CEILING
 from entry_wait_totals import (EntryWaitTotals, entry_timing_summary, record_broker_position_open,
                                record_common_stop_timing, record_entry_fill, record_entry_send)
 from parent_close_plan import partial_close_plan
+from async_parent_close import close_proof_checks
 
 
 ACTIVE = frozenset(('armed', 'running', 'paused', 'sending'))
@@ -40,13 +41,15 @@ HYBRID_MAX_POSITIONS = 200
 HYBRID_MAX_SUBMISSIONS = 512
 HYBRID_ROUNDS_PER_TICK = 25
 GOLD_PRIMARY_PER_ORDER_CAPABILITY = 'entry-gold-primary-per-order-v1'
+GOLD_PRIMARY_SINGLE_ORDER_CAPABILITY = 'entry-gold-primary-single-order-v1'
 PENDING_LIMIT_PROBE_INTERVAL = .05
 PASSIVE_RECONCILE_INTERVAL = 1.
 PASSIVE_RECONCILE_BATCH = 2
 LIMIT_HISTORY_ADMISSION_WAIT = 2.
 HYBRID_STOP_QUOTE_WAIT = 'Further entry stopped; waiting for a fresh broker quote to confirm the common stop'
 ENTRY_STOP_PRIORITY_CAPABILITY = 'entry-stop-priority-v1'
-CLOSE_PROOF_RECHECK_SECONDS = (.05, .15, .35)
+# Absolute deadlines. Keep the late recovery window for slow terminals.
+CLOSE_PROOF_RECHECK_SECONDS = (.025, .05, .085, .125, .16, .20, .235, .275, .35, .50, .75)
 CLOSE_HISTORY_PENDING_REASONS = frozenset((
     'Cannot read broker order history', 'Opening not found in broker history',
     'Cannot read broker deal history', 'No balanced full exit in broker history',
@@ -64,6 +67,14 @@ class LimitHistoryPending(ValueError):
 
 class LimitVolumeChanged(ValueError):
     """Live position and order rows disagree about a captured limit's volume."""
+
+
+class LimitSnapshotRace(LimitVolumeChanged, LimitHistoryPending):
+    """Individually valid opening and remainder rows need a coherent read."""
+
+
+LIMIT_VOLUME_MISMATCH = 'Hybrid opening volume changed or exceeds its reservation'
+LIMIT_SNAPSHOT_WAIT = 'Waiting for a consistent broker fill and limit remainder'
 
 
 class PreviousLimitHistoryPending(ValueError):
@@ -426,6 +437,10 @@ def gold_primary_order_limit(account, symbol):
     return None
 
 
+def gold_primary_single_order(account, symbol):
+    return symbol == 'XAUUSD'
+
+
 def primary_balance_risk_sizing(payload, account, metadata, include_credit=False):
     request = payload['primaryRiskRequest']
     if not isinstance(request, dict) or request.get('account') != str(account.login):
@@ -472,6 +487,14 @@ def primary_balance_risk_sizing(payload, account, metadata, include_credit=False
         order_limit['perOrderQuantityLimit'] = maximum
     total = step_down(round(math.floor(((budget/tick)/stop_pts/point)/step)*step, 10))
     chunk = step_down(min(total, maximum, cap or maximum, max(minimum,step_down(total*part_percent/100))))
+    if 'singleOrder' in request:
+        if (request['singleOrder'] is not True or not gold_primary_single_order(account.login, payload['symbol'])
+                or 'perOrderQuantityLimit' in request or request.get('quantityLimit') is not None):
+            raise ValueError('Unsupported single-order gold sizing')
+        if total > min(maximum, cap or maximum):
+            raise ValueError('Calculated gold volume exceeds the maximum for one order')
+        chunk = total
+        order_limit['singleOrder'] = True
     if total < minimum-1e-8 or chunk < minimum-1e-8 or math.ceil(total/chunk-1e-9)>HYBRID_MAX_MARKET_PARTS:
         raise ValueError('Primary balance risk cannot size a valid entry')
     limit = request.get('quantityLimit')
@@ -634,6 +657,7 @@ class EntryDiagnostics:
     NUMBERS = frozenset(('readWaitMs','readQueueMs','readWorkMs','readResumeMs','quoteAgeMs','contextMs','workerLockWaitMs',
         'workerRpcMs','retcode','lockWaitMs','nativeMs','totalMs','heldMs','repeats',
         'positionCount','changedPositions','mt5Ms','ledgerBeforeMs','ledgerInsertMs','ledgerCommitMs','ledgerAfterMs',
+        'ledgerCommitWaitMs','ledgerCheckpointOverlapMs','ledgerAutoCheckpointPages',
         'admissionQueueMs','nativeAgeMs','nativeTickUtcMs','nativeCapturedAtMs','nativeReadMs','rawTickMs',
         'terminalPingMicros','maxNativeAgeMs'))
 
@@ -1544,7 +1568,7 @@ class ChunkEntries:
             raise ValueError('Hybrid parent does not exist')
         _, payload, state = found
         if (payload.get('executionPolicy') != 'hybrid-market-limit-v1' or command.get('symbol') != payload['symbol']
-                or state['phase'] == 'unknown' or state.get('protectionPending') or state.get('closurePending')
+                or state.get('protectionPending') or state.get('closurePending')
                 or state.get('positionsClosed') and not allow_empty_mirror
                 or any(details.get('commonStopUncertain') for details in state['accounts'].values())):
             raise ValueError('Hybrid ownership or previous protection is unconfirmed')
@@ -1564,6 +1588,17 @@ class ChunkEntries:
             number(command['sl'], 'Stop loss')
         if 'tp' in command and number(command['tp'], 'Take profit', positive=False) < 0:
             raise ValueError('Take profit cannot be negative')
+        limit_wait = self._limit_fill_waiting(state)
+        if limit_wait:
+            captured = command.get('capturedTarget')
+            if captured is not None and not isinstance(captured, dict):
+                raise ValueError('Invalid captured protection target')
+            recovered = self._recover_filled_limit(payload, state, captured_ticket=(captured or {}).get('ticket'))
+            if not recovered:
+                raise ValueError('Protection is waiting for exact broker confirmation of the captured limit')
+            self._expiry(command)
+        if state['phase'] == 'unknown':
+            raise ValueError('Hybrid ownership or previous protection is unconfirmed')
         if any(child['state'] in ('sending','unknown') for child in state['children']):
             if not self._recover_stopped_zero_price_fill(payload, state, accounts):
                 raise ValueError('Hybrid ownership or previous protection is unconfirmed')
@@ -1728,6 +1763,9 @@ class ChunkEntries:
                     or any(child['state'] not in ('confirmed','cancelled','rejected') for child in state['children'])
                     or any(details.get('commonStopUncertain') for details in state['accounts'].values())):
                 return False
+            if state.get('pendingPartialProof') and self._recover_partial_remainder(
+                    identifier, payload, state, saved[1]):
+                return True
             closed_positions = []
             for account in state['accounts']:
                 positions = [child['positions'][account] for child in state['children'] if account in child.get('positions', {})]
@@ -1763,6 +1801,7 @@ class ChunkEntries:
                 return False
             for position in closed_positions:
                 position['closed'] = True
+            state.pop('pendingPartialProof', None)
             state.pop('closurePending',None);state.pop('protectionPause',None)
             state.update(phase='stopped',positionsClosed=True,hasOpenPositions=False,positionsConfirmed=True,
                 positionLifecycle='closed',reason='Exact broker full exits confirmed; original close receipt retained')
@@ -1845,7 +1884,7 @@ class ChunkEntries:
                     raise error(reason+': '+detail if detail else reason)
                 if exact_exit and not self._exact_closed_opening(payload,captured,proof):
                     raise ValueError('Owned position does not match the exact full exit')
-                result.append(dict(ticket=captured['ticket'],status='closed',volume=0.))
+                result.append(dict(ticket=captured['ticket'],status='closed',volume=0.,positionId=proof.get('positionId')))
                 continue
             volume = number(row.get('lots'),'Owned remaining close volume')
             if (row.get('symbol') != payload['symbol'] or row.get('type') != payload['side']
@@ -1861,9 +1900,11 @@ class ChunkEntries:
                         or abs(float(proof.get('fillPrice',0))-captured['fillPrice'])>1e-8):
                     raise ValueError('Exact broker opening-to-position proof changed')
             result.append(dict(ticket=captured['ticket'],status='open',volume=volume,sl=float(row['sl']),tp=float(row['tp'])))
+            if preflight and data.get('closeHintFolder'):
+                result[-1]['closeHintFolder'] = data['closeHintFolder']
         return result
 
-    def _refresh_protection_positions(self, payload, state, *, account_views=None):
+    def _refresh_protection_positions(self, payload, state, *, account_views=None, persist=True):
         reduced = False
         for account in state['accounts']:
             view = (account_views or {}).get(account)
@@ -1889,8 +1930,72 @@ class ChunkEntries:
         if reduced:
             state['entryReduced'] = True
         self._hybrid_recount(payload,state)
-        self._save(state)
+        if persist:
+            self._save(state)
         return reduced
+
+    @staticmethod
+    def _limit_fill_waiting(state):
+        reconciliation = state.get('reconciliation') or {}
+        return (state['phase'] == 'unknown' and state.get('reason') in (LIMIT_VOLUME_MISMATCH, LIMIT_SNAPSHOT_WAIT)
+                or reconciliation.get('limitSnapshotRace') and reconciliation.get('status') == 'checking')
+
+    def _recover_filled_limit(self, payload, state, *, for_close=False, captured_ticket=None):
+        """Recover one fully executed isolated limit using the exact broker opening."""
+        account = self.account_id if isinstance(self, AccountPlanEntries) else getattr(self, 'lane_account', None)
+        if (account is None or set(state['accounts']) != {account} or payload.get('initialSizingOnly') is not True
+                or len(state['children']) != 1 or not self._limit_fill_waiting(state)
+                or state.get('protectionPending') or state.get('closurePending')
+                or any(row.get('commonStopUncertain') or row.get('riskRepairRequired') for row in state['accounts'].values())):
+            return
+        child = state['children'][0]
+        outcome = self._limit_results(state, child).get(account, {})
+        if (child['type'] != 'limit' or child['state'] != 'pending' or child.get('positions')
+                or outcome.get('status') != 'ok' or set(child['volumes']) != {account}
+                or any(row.get('status') in ('claimed','unknown') for row in child.get('cancellations', {}).values())):
+            return
+        ticket, view = self._limit_view(payload, account, outcome)
+        if view.get('server') != self.bridge.config['server']:
+            raise ValueError('Limit status server mismatch')
+        if view.get('pending'):
+            return  # The existing reservation remains locked until the exact view settles.
+        positions = view.get('positions', [])
+        terminal = view.get('terminal', {})
+        closed = terminal.get('phase') == 'closed' and not positions
+        if closed:
+            if not for_close:
+                return
+            proof = terminal.get('openingProof', {})
+            if (proof.get('kind') != 'exact-balanced-opening-v1' or proof.get('openingTicket') != ticket
+                    or proof.get('positionId') != terminal.get('positionId') or proof.get('symbol') != payload['symbol']
+                    or proof.get('side') != payload['side']):
+                return
+            volume = number(proof.get('volume'), 'Broker full exit volume')
+        elif len(positions) == 1 and terminal.get('phase') == 'active':
+            if captured_ticket is not None and str(positions[0]['ticket']) != captured_ticket:
+                return
+            volume = number(positions[0]['lots'], 'Broker limit fill volume')
+        else:
+            return
+        if abs(volume-child['volumes'][account]) > 1e-8:
+            return
+        self._hybrid_apply_limit_view(payload, state, child, account, ticket, view, cancel=True, persist_fill=False)
+        child['state'] = 'confirmed'
+        child.setdefault('settledAccounts', {})[account] = True
+        state.pop('reconciliation', None)
+        state.get('laneReconciliation', {}).pop(account, None)
+        state.pop('observeAdmissionHold', None)
+        self.reconcile_jobs.pop(state['id'], None)
+        self.reconcile_poll_at.pop(state['id'], None)
+        reason = 'Exact broker limit fill confirmed; entry will not resume'
+        state['accounts'][account].update(positionsClosed=closed, entryStatus='stopped', entryReason=reason)
+        state.get('lanePhases', {})[account] = 'stopped'
+        if for_close:
+            state['accounts'][account]['userStopped'] = True
+        state.update(hasOpenPositions=not closed, positionsClosed=closed, positionsConfirmed=True,
+                     positionLifecycle='closed' if closed else 'open')
+        self._phase(state, 'stopped', reason)
+        return True
 
     def _close_position_locked(self, command, fingerprint):
         identifier,entry_id=command['id'],command['entryId']
@@ -1902,8 +2007,15 @@ class ChunkEntries:
         found=self._load(entry_id)
         if not found: raise ValueError('Hybrid parent does not exist')
         _,payload,state=found
-        if (payload.get('executionPolicy') != 'hybrid-market-limit-v1' or command['symbol'] != payload['symbol']
-                or state['phase']=='unknown' or state.get('protectionPending') or state.get('closurePending')
+        if payload.get('executionPolicy') != 'hybrid-market-limit-v1' or command['symbol'] != payload['symbol']:
+            raise ValueError('Whole-parent close blocked by uncertain ownership or protection')
+        reconciliation = state.get('reconciliation') or {}
+        checking_limit = reconciliation.get('limitSnapshotRace') and reconciliation.get('status') == 'checking'
+        if 'closePercent' not in command and self._limit_fill_waiting(state):
+            self._recover_filled_limit(payload,state,for_close=True)
+        if checking_limit and state.get('reconciliation'):
+            raise ValueError('Close is waiting for exact broker confirmation of the captured limit')
+        if (state['phase']=='unknown' or state.get('protectionPending') or state.get('closurePending')
                 or any(child['state'] in ('sending','unknown') for child in state['children'])
                 or any(details.get('commonStopUncertain') for details in state['accounts'].values())):
             raise ValueError('Whole-parent close blocked by uncertain ownership or protection')
@@ -1965,14 +2077,14 @@ class ChunkEntries:
                 if len(views)==1:
                     reason = result['accountResults'].get(next(iter(views)),{}).get('reason') or reason
                 raise RuntimeError(reason)
-            # Read all accounts again: no successful envelope relies solely on
-            # an order-send retcode or an earlier account's stale snapshot.
+            # Partial and legacy multi-account controls keep their final
+            # read. A single-account full close already has an exit proof.
             if partial:
                 self._refresh_protection_positions(payload,state)
                 for account,plan in plans.items():
                     if abs(state['accounts'][account]['filledVolume']-plan['remaining'])>1e-8:
                         raise RuntimeError('Final parent partial-close remainder proof is incomplete')
-            else:
+            elif not getattr(self, 'account_close_proof_is_final', False):
                 for account in state['accounts']:
                     after = measure_control_stage(timings[account], 'finalProofMs',
                         self._owned_close_view, payload, state, account)
@@ -2002,12 +2114,17 @@ class ChunkEntries:
         self._save(state, ('chunk_entry_closures', identifier, result))
         return dict(result=result,entry=public_record(state))
 
-    def _confirm_account_full_close(self, identifier, payload, state, account, before_open, exact_close_orders):
+    def _proof_view(self, timing, *args, **kwargs):
+        timing['proofReads'] = timing.get('proofReads', 0) + 1
+        return measure_control_stage(timing, 'proofReadMs', self._owned_close_view, *args, **kwargs)
+
+    def _confirm_account_full_close(self, identifier, payload, state, account, before_open, exact_close_orders, hint_folder, timing=None):
+        timing = {} if timing is None else timing
         try:
-            after = self._owned_close_view(payload,state,account)
+            after = self._proof_view(timing, payload,state,account)
             still_open = {row['ticket'] for row in after if row['status']!='closed'}
             if not still_open:
-                return
+                return after
             reason = RuntimeError('Broker has not confirmed every owned position fully closed')
             if not still_open <= before_open:
                 raise reason
@@ -2018,26 +2135,119 @@ class ChunkEntries:
 
         # DONE can precede the account's updated position view and deal history.
         # Recheck only the captured account and tickets, without sending again.
-        started = time.monotonic()
-        deadline = started + CLOSE_PROOF_RECHECK_SECONDS[-1]
-        for delay in CLOSE_PROOF_RECHECK_SECONDS:
-            now = time.monotonic()
-            if now >= deadline:
-                break
-            if started+delay > now:
-                time.sleep(started+delay-now)
+        for _ in close_proof_checks(CLOSE_PROOF_RECHECK_SECONDS, hint_folder, account,
+                                    self.bridge.config['server'], payload['symbol'], exact_close_orders):
             try:
-                after = self._owned_close_view(payload,state,account,exact_exit=True,close_control_id=identifier)
+                after = self._proof_view(timing, payload,state,account,exact_exit=True,close_control_id=identifier)
             except CloseHistoryPending as error:
                 reason = error
                 continue
             still_open = {row['ticket'] for row in after if row['status']!='closed'}
             if not still_open:
-                return
+                return after
             reason = RuntimeError('Broker has not confirmed every owned position fully closed')
             if not still_open <= before_open:
                 break
         raise reason
+
+    def _recover_close_prices(self, payload, account, positions, after, exact_close_orders):
+        identities = {row['ticket']:row['positionId'] for row in after if row.get('positionId')}
+        missing = [row for row in positions if row.get('fillPrice') == 0
+                   and row.get('providerOrderId') in exact_close_orders and row['ticket'] in identities]
+        if not missing:
+            return
+        targets = [(row['providerOrderId'], identities[row['ticket']], row['filledVolume']) for row in missing]
+        try:
+            proof = self._call(account, 'entry_close_prices', payload['symbol'], payload['side'], targets)
+            if str(proof.get('account')) != account or proof.get('server') != self.bridge.config['server']:
+                return
+            for row in missing:
+                price = proof['prices'].get(row['providerOrderId'])
+                if type(price) in (int, float) and math.isfinite(price) and price > 0:
+                    row['fillPrice'] = price
+                    row['fillPriceSource'] = 'broker-deal-history'
+        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            # An unavailable price cannot revoke a separately proven close.
+            return
+
+    def _confirm_partial_remainder(self, payload, state, account, rows, plan, orders, timing=None):
+        timing = {} if timing is None else timing
+        before = {row['ticket']: row['volume'] for row in rows}
+        expected = {ticket: size-plan['volumes'].get(ticket, 0) for ticket, size in before.items()}
+        sent = sum(amount > 0 for amount in plan['volumes'].values())
+        checks = close_proof_checks(CLOSE_PROOF_RECHECK_SECONDS, None, account,
+                                    self.bridge.config['server'], payload['symbol'], orders)
+        # DONE may precede the terminal snapshot. Only reread an unchanged
+        # or already expected ticket, never replay the partial close.
+        while True:
+            after = self._proof_view(timing, payload, state, account)
+            actual = {row['ticket']: row['volume'] for row in after}
+            if len(after) != len(before) or actual.keys() != before.keys():
+                break
+            stale = [key for key, size in actual.items() if not abs(size-expected[key]) <= 1e-8]
+            if not stale:
+                return
+            if not sent or len(orders) != sent or not all(abs(actual[key]-before[key]) <= 1e-8 for key in stale):
+                break
+            if next(checks, False) is False:
+                # Persist only an unchanged stale snapshot after exact DONE
+                # receipts. Never infer a partial fill from an ambiguous send.
+                if (set(state.get('accounts', {})) == {account} and state.get('closurePending')
+                        and all(row['status']=='open' for row in rows) and any(v > 1e-8 for v in expected.values())):
+                    state['pendingPartialProof'] = dict(account=account, expected=expected,
+                        orders=sorted(orders), control=state['closurePending'])
+                break
+        raise RuntimeError('Broker has not confirmed the exact partial-close remainder')
+
+    def _recover_partial_remainder(self, identifier, payload, state, receipt):
+        """One read-only broker check on the existing reconciliation path."""
+        proof = state['pendingPartialProof']
+        account = proof['account']
+        expected = proof['expected']
+        result = receipt.get('accountResults', {}).get(account, {})
+        if (proof['control'] != identifier or receipt.get('id') != identifier or not receipt.get('closePercent')
+                or set(state['accounts']) != {account} or result.get('status') != 'unknown'
+                or not expected or not proof['orders'] or not all(math.isfinite(v) and v >= 0 for v in expected.values())
+                or not any(v > 1e-8 for v in expected.values())):
+            return False
+        positions = [child['positions'][account] for child in state['children'] if account in child.get('positions', {})]
+        before = {p['ticket']:p['volume'] for p in positions}
+        if (len(before) != len(positions) or before.keys() != expected.keys()
+                or any(not 0 < before[key] or expected[key] > before[key] for key in before)):
+            return False
+        reduced = {key for key in before if before[key] > expected[key] + 1e-8}
+        fills = result.get('positions', [])
+        if (not reduced or len(fills) != len(reduced) or {row['ticket'] for row in fills} != reduced
+                or sorted(row['providerOrderId'] for row in fills) != proof['orders']
+                or any(row.get('status') != 'ok' or row.get('retcode') != 10009 or row.get('operation') != 'close'
+                       or not abs(before[row['ticket']] - expected[row['ticket']] - row['filledVolume']) <= 1e-8
+                       for row in fills)):
+            return False
+        watch = [dict(account=account, ticket=p['openingTicket'], positionTicket=p['ticket'],
+                      symbol=payload['symbol']) for p in positions]
+        view = self._call(account, 'entry_close_reconciliation', identifier, watch)
+        if (str(view.get('account')) != account or view.get('server') != self.bridge.config['server']
+                or not isinstance(view.get('orders'), list) or any(not row.get('__isPosition')
+                    and row.get('symbol') == payload['symbol'] for row in view['orders'])):
+            return False
+        rows = self._owned_close_view(payload, state, account, data=view, exact_exit=True)
+        if any((row['status']=='closed') != (expected[row['ticket']]==0)
+               or not abs(row['volume'] - expected[row['ticket']]) <= 1e-8 for row in rows):
+            return False
+        candidate = copy.deepcopy(state)
+        # Reuse the normal SL/TP, ownership and incoming/outgoing deal checks.
+        if not self._refresh_protection_positions(payload, candidate, account_views={account:view}, persist=False):
+            return False
+        details = candidate['accounts'][account]
+        if not abs(details['filledVolume'] - sum(expected.values())) <= 1e-8:
+            return False
+        details.update(userStopped=True, entryStatus='stopped', entryReason='Partial remainder confirmed by broker history')
+        for key in ('closurePending', 'pendingPartialProof', 'protectionPause'):
+            candidate.pop(key, None)
+        candidate.update(phase='stopped', positionsClosed=False, hasOpenPositions=True, positionsConfirmed=True,
+                         positionLifecycle='open', entryReduced=True, reason='Exact partial remainder confirmed; original receipt retained')
+        self._save(candidate)
+        return True
 
     def _close_account_positions(self, identifier, payload, state, account, rows, plan, timing):
         result=dict(status='unknown',positions=[])
@@ -2053,7 +2263,7 @@ class ChunkEntries:
                 requests.append(dict(id=close_id,ticket=row['ticket'],symbol=payload['symbol'],
                                      volume=amount,expectedVolume=row['volume']))
             batch_reply = None
-            if plan is None and self.bridge.config.get('entryAsyncClose') is True and len(requests) > 1:
+            if plan is None and self.bridge.config.get('entryAsyncClose', True) is True and len(requests) > 1:
                 from async_parent_close import MAX_TICKETS, wait_for_reply
                 if len(requests) <= MAX_TICKETS:
                     expires = time.time()*1000+3000
@@ -2061,6 +2271,8 @@ class ChunkEntries:
                     batch = measure_control_stage(timing, 'batchSubmitMs', self._call,
                         account, 'entry_close_batch', identifier, batch_requests)
                     if batch.get('available') is not False:
+                        timing['ledgerBeforeMs'] = batch['ledgerBeforeMs']
+                        timing.update(batch.get('ledgerTiming', {}))
                         measure_control_stage(timing, 'batchWaitMs', wait_for_reply, batch['location'],batch['batch'])
                         batch_reply = measure_control_stage(timing, 'batchReceiptMs', self._call, account,
                             'entry_close_batch_finish',batch['batch'],batch_requests)
@@ -2074,7 +2286,7 @@ class ChunkEntries:
                 if batch_reply is None:
                     reply = measure_control_stage(timing, 'orderCommandMs', self._call, account, 'execute', 'close',
                         dict(request,expiresAt=time.time()*1000+3000))
-                    for field in ('mt5Ms', 'ledgerBeforeMs', 'ledgerAfterMs'):
+                    for field in ('mt5Ms', 'ledgerBeforeMs', 'ledgerAfterMs', 'ledgerCommitWaitMs', 'ledgerCheckpointOverlapMs'):
                         value = reply.get('serverTiming', {}).get(field)
                         if value is not None:
                             timing[field] = round(timing.get(field, 0.) + value, 3)
@@ -2093,32 +2305,34 @@ class ChunkEntries:
                     if batch_reply is None:
                         break
                     continue
-                if plan is None:
-                    order=outcome.get('providerOrderId')
-                    volume=outcome.get('filledVolume')
-                    if (str(reply.get('account'))==account and reply.get('server')==self.bridge.config['server']
-                            and outcome.get('operation')=='close' and outcome.get('ticket')==ticket
-                            and outcome.get('retcode')==10009 and isinstance(order,str) and re.fullmatch(r'[1-9][0-9]{0,19}',order)
-                            and type(volume) in (int,float) and volume>0 and abs(volume-amount)<=1e-8):
-                        exact_close_orders.add(order)
+                order=outcome.get('providerOrderId')
+                volume=outcome.get('filledVolume')
+                if (str(reply.get('account'))==account and reply.get('server')==self.bridge.config['server']
+                        and outcome.get('operation')=='close' and outcome.get('ticket')==ticket
+                        and outcome.get('retcode')==10009 and isinstance(order,str) and re.fullmatch(r'[1-9][0-9]{0,19}',order)
+                        and type(volume) in (int,float) and volume>0 and abs(volume-amount)<=1e-8):
+                    exact_close_orders.add(order)
             if len(dispatch_offsets) > 1:
                 timing['batchDispatchSpreadMs'] = round(max(dispatch_offsets)-min(dispatch_offsets),3)
             if unresolved:
                 raise RuntimeError(unresolved)
             if plan is not None:
-                after = measure_control_stage(timing, 'proofMs', self._owned_close_view, payload, state, account)
-                before={row['ticket']:row['volume'] for row in rows}
-                for row in after:
-                    if abs(row['volume']-(before[row['ticket']]-plan['volumes'].get(row['ticket'],0)))>1e-8:
-                        raise RuntimeError('Broker has not confirmed the exact partial-close remainder')
+                measure_control_stage(timing, 'proofMs', self._confirm_partial_remainder,
+                                      payload, state, account, rows, plan, exact_close_orders, timing)
                 result.update(filledVolume=plan['volume'],remainingVolume=plan['remaining'])
             else:
                 before_open={row['ticket'] for row in rows if row['status']=='open'}
-                measure_control_stage(timing, 'proofMs', self._confirm_account_full_close,
-                    identifier, payload, state, account, before_open, exact_close_orders)
+                hint_folder = next((row['closeHintFolder'] for row in rows if row.get('closeHintFolder')), None)
+                after = measure_control_stage(timing, 'proofMs', self._confirm_account_full_close,
+                    identifier, payload, state, account, before_open, exact_close_orders, hint_folder, timing)
+                measure_control_stage(timing, 'priceRecoveryMs', self._recover_close_prices,
+                                      payload, account, result['positions'], after, exact_close_orders)
             result['status']='ok'
         except Exception as error:
             result['reason']=str(error)
+        finally:
+            if 'proofReadMs' in timing and 'proofMs' in timing:
+                timing['proofWaitMs'] = max(0., round(timing['proofMs'] - timing['proofReadMs'], 3))
         return result
 
     def _active_rows(self):
@@ -3581,7 +3795,8 @@ class ChunkEntries:
         except Exception:
             return changed  # Missing optional evidence never halts or releases a trade.
 
-    def _hybrid_apply_limit_view(self, payload, state, child, account, ticket, view, cancel, retain_pending_fill=False):
+    def _hybrid_apply_limit_view(self, payload, state, child, account, ticket, view, cancel, retain_pending_fill=False,
+                                 *, persist_fill=True):
         """D492 exact proof; joined tasks also retain proven partial fills."""
         direction = 1 if payload['side'] == 'buy' else -1
         changed = False
@@ -3620,8 +3835,7 @@ class ChunkEntries:
         previous = child.get('positions', {}).get(account, {})
         volume = number(positions[0]['lots'], 'Hybrid limit filled volume') if positions else 0.
         remaining = number(pending[0]['lots'], 'Hybrid limit remainder') if pending else 0.
-        if volume + 1e-8 < previous.get('volume', 0) or volume + remaining > child['volumes'][account] + 1e-8:
-            raise LimitVolumeChanged('Hybrid opening volume changed or exceeds its reservation')
+        reserved = child['volumes'][account]
         for row, position in [(row, False) for row in pending] + [(row, True) for row in positions]:
             if (row.get('symbol') != payload['symbol'] or row.get('type') != payload['side']
                     or abs(float(row.get('sl', 0)) - stop) > 1e-8
@@ -3630,8 +3844,16 @@ class ChunkEntries:
             if not position:
                 if str(row['ticket']) != ticket or abs(float(row['open_price'])-price) > 1e-8:
                     raise ValueError('Hybrid pending reservation changed')
-                if abs(volume+remaining-child['volumes'][account]) > 1e-8:
-                    raise LimitVolumeChanged('Hybrid pending reservation changed')
+        # Two terminal reads can disagree across the fill. Even if both rows
+        # are individually plausible, neither volume is available for a new
+        # order until the exact broker history and inventory agree.
+        if (not cancel and pending and positions and 0 < volume <= reserved+1e-8 and 0 < remaining <= reserved+1e-8
+                and volume+1e-8 >= previous.get('volume', 0) and abs(volume+remaining-reserved) > 1e-8):
+            raise LimitSnapshotRace(LIMIT_SNAPSHOT_WAIT)
+        if volume + 1e-8 < previous.get('volume', 0) or volume + remaining > reserved + 1e-8:
+            raise LimitVolumeChanged(LIMIT_VOLUME_MISMATCH)
+        if pending and abs(volume+remaining-reserved) > 1e-8:
+            raise LimitVolumeChanged('Hybrid pending reservation changed')
         if positions:
             row = positions[0]
             fill = number(row['open_price'], 'Hybrid limit fill price')
@@ -3655,7 +3877,8 @@ class ChunkEntries:
                 # Preserve every known fill even if another account's
                 # subsequent status read fails or the receiver restarts.
                 self._hybrid_recount(payload, state, allow_excess_risk=True)
-                self._save(state)
+                if persist_fill:
+                    self._save(state)
                 changed = True
         elif not pending and terminal.get('phase') != 'cancelled':
             if (terminal.get('phase') == 'unknown' and terminal.get('reason') in CLOSE_HISTORY_PENDING_REASONS):
@@ -4392,6 +4615,8 @@ class ChunkEntries:
             reason=str(error)[:512], attempts=0)
         if isinstance(error, LimitHistoryPending):
             state['reconciliation']['limitHistoryPending'] = True
+        if isinstance(error, LimitSnapshotRace):
+            state['reconciliation']['limitSnapshotRace'] = True
         self._phase(state, 'paused', 'Checking exact broker execution; reserved volume remains locked')
         return True
 
@@ -4805,6 +5030,10 @@ class ChunkEntries:
             volume = min(volume,cap)
             if volume < details['spec']['minQty']-1e-8:
                 return 0.
+        sizing = state.get('primaryRiskSizing', {})
+        if sizing.get('singleOrder') is True and sizing['account'] == account:
+            if details['filledVolume'] > 1e-8 or abs(volume-details['targetVolume']) > 1e-8:
+                return 0.
         return volume
 
     def _independent_send(self, payload, state, account, kind, price, volume, bid, ask, reserved=None):
@@ -5123,18 +5352,18 @@ class ChunkEntries:
                 pending_limits = []
                 now = time.monotonic()
                 exact_limit = self._next_limit_read(payload, state, account, now)
-                if (hasattr(self, 'lane_account') and payload.get('initialSizingOnly') is True
-                        and now >= self.pending_probe_at):
+                if hasattr(self, 'lane_account') and payload.get('initialSizingOnly') is True:
                     lower, upper = market_price_bounds(payload)
                     edge = upper if payload['side'] == 'buy' else lower
+                    probe_due = now >= self.pending_probe_at
                     for child in self._parallel_pending(state, account):
-                        if (now >= self.pending_poll_at.get(child['id'], 0) or not self._limit_at_edge(child, account, edge)
-                                or account in child.get('cancellations', {})):
+                        if now >= self.pending_poll_at.get(child['id'], 0) or account in child.get('cancellations', {}):
                             continue
                         ticket = str(self._limit_results(state, child).get(account, {}).get('providerOrderId', ''))
                         if re.fullmatch(r'[1-9][0-9]{0,19}', ticket):
-                            pending_limits.append((ticket, self._pending_remainder([child], account)))
-                    if pending_limits:
+                            volume = self._pending_remainder([child], account) if probe_due and self._limit_at_edge(child, account, edge) else None
+                            pending_limits.append((ticket, volume))
+                    if any(volume is not None for _, volume in pending_limits):
                         self.pending_probe_at = now + PENDING_LIMIT_PROBE_INTERVAL
                 queued = time.monotonic()
                 def read(account=account, watch=watch, queued=queued, pending_limits=tuple(pending_limits),
@@ -5660,12 +5889,12 @@ class ChunkEntries:
                     early = set()
                     if initial_sizing_only and not due:
                         early = {account for account in selected if account not in child.get('cancellations', {})
-                                 and self._limit_at_edge(child, account, edge)
                                  and (self._pending_order_changed(state, child, account, limit_changes)
-                                      or self._pending_fill_ahead(payload, state, child, account, evidence.get(account))
-                                      or account == local and sibling and any(row['lots'] >
-                                          child.get('positions', {}).get(account, {}).get('volume', 0.)+1e-8
-                                          for row in sibling['positions']))}
+                                      or self._limit_at_edge(child, account, edge)
+                                      and (self._pending_fill_ahead(payload, state, child, account, evidence.get(account))
+                                           or account == local and sibling and any(row['lots'] >
+                                               child.get('positions', {}).get(account, {}).get('volume', 0.)+1e-8
+                                               for row in sibling['positions'])))}
                     # Direct and supplementary edge orders stay working through the return tick.
                     inside = {account for account in selected if lower-1e-8 <= quotes[account][1 if direction == 1 else 0] <= upper+1e-8
                               and (not initial_sizing_only or not self._limit_at_edge(child, account, edge))
@@ -6577,6 +6806,9 @@ class AccountPlanBridge:
 
 
 class AccountPlanEntries(ChunkEntries):
+    # After draining this one account and settling its limits, the exact exit
+    # proof is already final under the account engine's control lock.
+    account_close_proof_is_final = True
     _DIRECTION_CANDIDATE = """json_type({entry}.state,'$.symbol')='text'
         AND json_type({entry}.state,'$.side')='text'
         AND (json_extract({entry}.state,'$.phase') IN ('armed','running','paused','sending','unknown')
@@ -7110,6 +7342,7 @@ class IsolatedEntries(ChunkEntries):
         self.checkpoint_signatures = {}
         self.account_stop_executor = ThreadPoolExecutor(max_workers=17,thread_name_prefix='iscc-account-stop')
         self.account_stop_jobs = {}
+        self.live_full_closes = set()
         self.startup_controls_scheduled = False
         self.restoring = True
         super().__init__(bridge)
@@ -7264,10 +7497,21 @@ class IsolatedEntries(ChunkEntries):
     def _account_control_id(identifier, account, operation):
         return 'account-'+operation+':'+hashlib.sha256((identifier+':'+account).encode()).hexdigest()
 
+    @staticmethod
+    def _summarize_account_control(result, operation):
+        outcomes = result['accountResults'].values()
+        statuses = [row['status'] for row in outcomes]
+        result.update(status='unknown' if 'unknown' in statuses else 'ok' if all(s=='ok' for s in statuses) else 'rejected',
+            partialProtection=operation=='protection' and any(s!='ok' for s in statuses)
+            and any(row['status']=='ok' and row.get('noPosition') is not True for row in outcomes),
+            reason='Each account retains its own control outcome; no automatic replay')
+
     def reconcile_account_controls(self, identifier):
         """Rebuild the envelope from account journals; never dispatch a command."""
         for table, operation in (('chunk_entry_protections','protection'), ('chunk_entry_closures','close')):
             with self.storage.lock:
+                if identifier in self.live_full_closes:
+                    return
                 saved = self.storage.db.execute('SELECT result FROM '+table+' WHERE id=?', (identifier,)).fetchone()
             if not saved:
                 continue
@@ -7291,18 +7535,18 @@ class IsolatedEntries(ChunkEntries):
             with self.storage.lock:
                 # Concurrent accounts merge only their own durable results.
                 current = json.loads(self.storage.db.execute('SELECT result FROM '+table+' WHERE id=?', (identifier,)).fetchone()[0])
+                if current['status'] != 'unknown':
+                    return
                 before = copy.deepcopy(current)
                 for account, outcome in updates.items():
-                    timing = current['accountResults'].get(account, {}).get('coordinatorTiming')
+                    previous = current['accountResults'].get(account, {})
+                    if previous.get('status') != 'unknown' and outcome['status'] == 'unknown':
+                        continue
+                    timing = previous.get('coordinatorTiming')
                     if timing is not None:
                         outcome['coordinatorTiming'] = timing
-                current['accountResults'].update(updates)
-                outcomes = current['accountResults'].values()
-                statuses = [row['status'] for row in outcomes]
-                current.update(status='unknown' if 'unknown' in statuses else 'ok' if all(s=='ok' for s in statuses) else 'rejected',
-                    partialProtection=operation=='protection' and any(s!='ok' for s in statuses)
-                    and any(row['status']=='ok' and row.get('noPosition') is not True for row in outcomes),
-                    reason='Each account retains its own control outcome; no automatic replay')
+                    current['accountResults'][account] = outcome
+                self._summarize_account_control(current, operation)
                 if current != before:
                     self.storage.db.execute('UPDATE '+table+' SET result=? WHERE id=?', (json.dumps(current), identifier))
                     self.storage.db.commit()
@@ -7323,13 +7567,14 @@ class IsolatedEntries(ChunkEntries):
     @staticmethod
     def _stopped_before_admission(parent, account):
         details = parent['accounts'].get(account, {})
-        # These two states explicitly record that the lane did not start. A
-        # generic error or a stopped lane with order evidence is not enough.
+        # A final admission rejection or an explicitly unstarted account can
+        # be restored from the coordinator even when it has no account ledger.
+        reason = details.get('entryReason')
         return (parent.get('lanePhases', {}).get(account) == 'stopped'
                 and details.get('entryStatus') == 'stopped'
-                and details.get('entryReason') in (
+                and (details.get('admissionWaiting') is False and bool(reason) or reason in (
                     'Previous entry on this account and direction remains active or unconfirmed',
-                    'Receiver restarted before account admission; no automatic resumption')
+                    'Receiver restarted before account admission; no automatic resumption'))
                 and details.get('filledVolume') == 0 and details.get('pendingVolume', 0) == 0
                 and not any(details.get(flag) for flag in ('admissionWaiting', 'commonStopUncertain',
                     'riskRepairRequired', 'protectionPending', 'closurePending'))
@@ -7358,6 +7603,8 @@ class IsolatedEntries(ChunkEntries):
         account call, and a peer's rejection/unknown cannot revoke a success.
         New user intents still pass the account engine's unresolved-send guard.
         """
+        started = time.perf_counter()
+        coordinator = {}
         identifier, entry_id = command.get('id'), command.get('entryId')
         if (not isinstance(identifier,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,130}',identifier)
                 or not isinstance(entry_id,str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}',entry_id)):
@@ -7410,8 +7657,13 @@ class IsolatedEntries(ChunkEntries):
             if 'tp' in command and number(command['tp'],'Take profit',positive=False)<0:
                 raise ValueError('Take profit cannot be negative')
         table = 'chunk_entry_protections' if operation=='protection' else 'chunk_entry_closures'
+        batch_receipt = operation == 'close' and 'closePercent' not in command
         fingerprint = digest(command)
+        lock_started = time.perf_counter()
+        coordinator['validationMs'] = round((lock_started-started)*1000, 3)
         with self.storage.lock:
+            intent_started = time.perf_counter()
+            coordinator['intentLockWaitMs'] = round((intent_started-lock_started)*1000, 3)
             saved = self.storage.db.execute('SELECT digest,result FROM '+table+' WHERE id=?',(identifier,)).fetchone()
             if saved:
                 if saved[0] != fingerprint: raise ValueError('Account control ID reused with different parameters')
@@ -7427,8 +7679,15 @@ class IsolatedEntries(ChunkEntries):
                     reason='Independent account intents saved; no automatic replay',
                     accountResults={account:dict(status='unknown',reason='Account control not yet confirmed') for account in accounts})
                 if 'closePercent' in command:result['closePercent']=command['closePercent']
-                self.storage.db.execute('INSERT INTO '+table+' VALUES (?,?,?)',(identifier,fingerprint,json.dumps(result)))
-                self.storage.db.commit()
+                try:
+                    self.storage.db.execute('INSERT INTO '+table+' VALUES (?,?,?)',(identifier,fingerprint,json.dumps(result)))
+                    measure_control_stage(coordinator, 'intentCommitMs', self.storage.db.commit)
+                except Exception:
+                    self.storage.db.rollback()
+                    raise
+                if batch_receipt:
+                    self.live_full_closes.add(identifier)
+            coordinator['intentMs'] = round((time.perf_counter()-intent_started)*1000, 3)
         if saved:
             self.reconcile_account_controls(identifier)
         else:
@@ -7463,23 +7722,52 @@ class IsolatedEntries(ChunkEntries):
                              if engine else None)
                     # A durable local intent always outranks an exception.
                     # Validation failures before that intent cannot have sent.
-                    outcome=dict(status=receipt[1]['status'] if receipt else 'rejected' if isinstance(error,ValueError) else 'unknown',
-                                 reason=str(error),controlId=local['id'])
+                    value = receipt[1] if receipt else {}
+                    outcome=dict(value.get('accountResults', {}).get(account, {}),
+                        status=value.get('status', 'rejected' if isinstance(error,ValueError) else 'unknown'),
+                        reason=value.get('reason', str(error)),controlId=local['id'])
                 timing['accountMs'] = round((time.perf_counter()-started)*1000, 3)
                 outcome['coordinatorTiming'] = timing
+                if batch_receipt:
+                    return outcome
                 with self.storage.lock:
                     current=json.loads(self.storage.db.execute('SELECT result FROM '+table+' WHERE id=?',(identifier,)).fetchone()[0])
                     current['accountResults'][account]=outcome
                     self.storage.db.execute('UPDATE '+table+' SET result=? WHERE id=?',(json.dumps(current),identifier))
                     self.storage.db.commit()
-            jobs=[]
+            jobs={}
             try:
-                for account in accounts:
-                    jobs.append(self.account_stop_executor.submit(run, account, time.perf_counter()))
+                fanout_started = time.perf_counter()
+                try:
+                    for account in accounts:
+                        jobs[account] = self.account_stop_executor.submit(run, account, time.perf_counter())
+                finally:
+                    if jobs: wait(jobs.values())
+                coordinator['fanoutMs'] = round((time.perf_counter()-fanout_started)*1000, 3)
+                if batch_receipt:
+                    result['accountResults'] = {account: job.result() for account, job in jobs.items()}
+                    self._summarize_account_control(result, operation)
+                    receipt_started = time.perf_counter()
+                    encoded = json.dumps(result, allow_nan=False)
+                    locked_at = time.perf_counter()
+                    with self.storage.lock:
+                        coordinator['receiptLockWaitMs'] = round((time.perf_counter()-locked_at)*1000, 3)
+                        try:
+                            self.storage.db.execute('UPDATE '+table+' SET result=? WHERE id=?',(encoded,identifier))
+                            measure_control_stage(coordinator, 'receiptCommitMs', self.storage.db.commit)
+                        except Exception:
+                            self.storage.db.rollback()
+                            raise
+                    coordinator['receiptMs'] = round((time.perf_counter()-receipt_started)*1000, 3)
+                    entry = measure_control_stage(coordinator, 'projectionMs', self.get, entry_id)
+                    coordinator['totalMs'] = round((time.perf_counter()-started)*1000, 3)
+                    return dict(result=result, entry=entry, serverTiming={'closeCoordinator': coordinator})
+                for job in jobs.values(): job.result()
+                self.reconcile_account_controls(identifier)
             finally:
-                if jobs: wait(jobs)
-            for job in jobs: job.result()
-            self.reconcile_account_controls(identifier)
+                if batch_receipt:
+                    with self.storage.lock:
+                        self.live_full_closes.discard(identifier)
         receipt=self._protection_receipt(identifier) if operation=='protection' else self._closure_receipt(identifier)
         return dict(result=receipt[1],entry=self.get(entry_id))
 
@@ -7502,7 +7790,7 @@ class IsolatedEntries(ChunkEntries):
                     engine._restore_admission_hold(found[1], found[2])
                 self._index_owners(found[2])
                 self.account_states[(identifier,account)]=copy.deepcopy(found[2])
-            else:
+            elif not self._stopped_before_admission(state, account):
                 current=self.projections[identifier]
                 current['accounts'][account].update(entryStatus='stopped',entryReason='Receiver restarted before account admission; no automatic resumption')
                 current['accounts'][account].pop('admissionWaiting',None)
@@ -7657,12 +7945,12 @@ class IsolatedEntries(ChunkEntries):
                     if retry:
                         self.admission_retries[key]=(selected,copy.deepcopy(local),time.monotonic()+min(.5,.05*2**min(attempt,4)),attempt+1,deadline)
                     else:self.admission_retries.pop(key,None)
+                    # Preserve every peer's decision before publishing this
+                    # projection. A slower rejection cannot overwrite a newer one.
+                    with self.storage.lock:
+                        self.storage.db.execute('UPDATE chunk_entries SET state=? WHERE id=?',
+                            (json.dumps(parent,allow_nan=False),identifier));self.storage.db.commit()
                     self._publish_root(identifier)
-                # Failure is before any order intent. This durable admission
-                # status never enters the healthy peer's planning/send path.
-                with self.storage.lock:
-                    self.storage.db.execute('UPDATE chunk_entries SET state=? WHERE id=?',
-                        (json.dumps(parent,allow_nan=False),identifier));self.storage.db.commit()
             finally:
                 if diagnostic:diagnostic.finish(token,admissionQueueMs=queue_ms)
                 if selected is not None:
@@ -7741,8 +8029,8 @@ class IsolatedEntries(ChunkEntries):
         return super().list(active_only=active_only)
 
     def decorate_management(self, states):
-        # Reuse the normal management snapshot. Only a live, exact legacy
-        # ticket can trigger one journal lookup, with no scheduled native reads.
+        # A live owned ticket can trigger one bounded recovery. Active
+        # reconciliation of a new limit race already has its own broker read.
         self._refresh_projections()
         now = time.monotonic()
         for account, evidence in states.items():
@@ -7759,20 +8047,29 @@ class IsolatedEntries(ChunkEntries):
                 key = (identifier,account)
                 with self.projection_lock:
                     local = self.account_states.get(key)
-                    if (not local or local['phase'] != 'stopped' or now < self.stopped_fill_checks.get(key, 0)
-                            or not any(child['type']=='market' and child['state']=='unknown'
-                                and str(engine._limit_results(local,child).get(account,{}).get('providerOrderId')) == ticket
-                                for child in local['children'])):
+                    if not local or now < self.stopped_fill_checks.get(key, 0):
+                        continue
+                    prior_limit_race = (local['phase'] == 'unknown' and engine._limit_fill_waiting(local)
+                        and row.get('symbol') == local['symbol'] and row.get('type') == local['side'])
+                    prior_market_fill = (local['phase'] == 'stopped'
+                        and any(child['type']=='market' and child['state']=='unknown'
+                            and str(engine._limit_results(local,child).get(account,{}).get('providerOrderId')) == ticket
+                            for child in local['children']))
+                    if not (prior_limit_race or prior_market_fill):
                         continue
                     if len(self.stopped_fill_checks) >= 32:
                         self.stopped_fill_checks.pop(next(iter(self.stopped_fill_checks)))
-                    self.stopped_fill_checks[key] = now + 15
+                    self.stopped_fill_checks[key] = now + (1 if prior_limit_race else 15)
                 if not engine.lock.acquire(blocking=False):
                     continue
                 try:
                     found = engine._load(identifier)
                     if found and not engine._protecting(identifier):
-                        engine._recover_stopped_zero_price_fill(found[1], found[2], [account], evidence)
+                        if (prior_limit_race and found[2]['phase'] == 'unknown'
+                                and not any(key[0] == identifier and not job.done() for key, job in engine.lane_jobs.items())):
+                            engine._recover_filled_limit(found[1], found[2], captured_ticket=ticket)
+                        elif prior_market_fill:
+                            engine._recover_stopped_zero_price_fill(found[1], found[2], [account], evidence)
                 except (ValueError, TypeError, KeyError, OSError, RuntimeError):
                     pass  # The prior receipt and acquisition stop stay intact.
                 finally:
@@ -7806,6 +8103,8 @@ class IsolatedEntries(ChunkEntries):
                 reconciliation=local.get('reconciliation') or local.get('laneReconciliation',{}).get(account)
                 if reconciliation:
                     parent.setdefault('laneReconciliation',{})[account] = copy.deepcopy(reconciliation)
+                else:
+                    parent.get('laneReconciliation', {}).pop(account, None)
                 if local.get('hybridRemainderStop'):
                     parent['accounts'][account]['laneStopReason'] = local['hybridRemainderStop']
                 parent['stopRevision'] = max(parent.get('stopRevision',0),local.get('stopRevision',0))
@@ -8032,6 +8331,11 @@ class IsolatedEntries(ChunkEntries):
         if 'excludePrimary' in payload and (not exclude_primary or not followers):
             raise ValueError('Followers-only entry requires at least one selected linked account')
         accounts = followers if exclude_primary else {self.primary:1.,**followers}
+        if (isinstance(payload.get('primaryRiskRequest'), dict)
+                and payload['primaryRiskRequest'].get('singleOrder') is True):
+            if exclude_primary or not gold_primary_single_order(self.primary, payload['symbol']):
+                raise ValueError('Single-order sizing is limited to primary gold')
+            part_policies = {**part_policies, self.primary: 100}
         if set(part_policies).difference(accounts):
             raise ValueError('Account chunk percent belongs to an unselected account')
         if set(zones).difference(accounts):

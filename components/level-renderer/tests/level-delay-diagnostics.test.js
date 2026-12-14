@@ -145,7 +145,7 @@ test('A nonaligned history retry keeps its due time and only publishes an indica
 
   acknowledge = true;
   await f.fire();
-  assert.equal(f.calls.at(-1).at, start + 2350);
+  assert.equal(f.calls.at(-1).at, start + 1850);
   assert.deepEqual(f.sync.currentLevels(), { USTEC: [28340.9] });
   f.sync.stop();
 });
@@ -164,11 +164,34 @@ test('An unrelated indicator read cannot postpone a due history retry or bypass 
   f.snapshot(['source', 'second']);
   await f.fire();
   await f.fire();
+  await f.fire();
   assert.equal(f.nextAt(), start + 1350);
   await f.fire();
   assert.equal(f.calls.at(-1).at, start + 1350);
   assert.equal(f.calls.at(-1).payload.id, f.sync.records.get('source').id);
-  assert.deepEqual(f.calls.filter(call => !call.payload).map(call => call.at - start), [0, 1000]);
+  assert.deepEqual(f.calls.filter(call => !call.payload).map(call => call.at - start), [0, 500, 1000]);
+  f.sync.stop();
+});
+
+test('a deletion uses the early indicator window and waits for the actual removal acknowledgement',async()=>{
+  let deletionAt;
+  const f=scheduledFixture({request(payload,now){
+    if(payload?.action==='upsert')return f.applied(payload);
+    if(payload?.action==='delete')deletionAt=now;
+    return {candleLevels:{snapshotApplied:now>=deletionAt+500,levels:[]}};
+  }});
+  const start=f.clock();
+  f.snapshot(['source']);
+  await f.fire();
+  assert.equal(f.sync.status().ready,1);
+  assert.equal(f.sync.acceptRemovalEvent('source',{event:'http_request',dir:'out',method:'PUT',
+    host:'charts-storage.tradingview.com',path:'/charts-storage/user/sources?layout_id=working'}),true);
+  await f.fire();
+  assert.equal(f.sync.records.get('source').phase,'deleting');
+  assert.equal(f.nextAt(),start+500);
+  await f.fire();
+  assert.equal(f.sync.records.get('source').phase,'removed');
+  assert.equal(f.calls.at(-1).at,start+500);
   f.sync.stop();
 });
 

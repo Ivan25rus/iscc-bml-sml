@@ -158,8 +158,8 @@ class ChunkGuardTests(unittest.TestCase):
     def test_final_guard_cannot_renew_expired_command(self):
         now=time.time();self.payload['expiresAt']=now*1000+1000
         original=self.bridge.guard_chunk_request;calls=[]
-        def delayed(payload,request):
-            original(payload,request);calls.append(1)
+        def delayed(payload,request, timing=None):
+            original(payload,request, timing);calls.append(1)
             if len(calls)==2:self.payload['expiresAt']=now*1000-1
         # Simulate the wall clock advancing inside the second terminal read.
         def stamp():return now+2 if len(calls)>=2 else now
@@ -177,8 +177,8 @@ class ChunkGuardTests(unittest.TestCase):
         previous=self.mt5.positions[0]
         self.payload['entryGuard']['positions']=[dict(ticket=str(previous.ticket),volume=previous.volume,sl=previous.sl,tp=previous.tp)]
         original=self.bridge.guard_chunk_request;calls=[]
-        def race(payload,request):
-            original(payload,request);calls.append(1)
+        def race(payload,request, timing=None):
+            original(payload,request, timing);calls.append(1)
             if len(calls)==1:self.mt5.positions=[]
         self.bridge.guard_chunk_request=race
         self.assertEqual(self.bridge.execute('place',self.payload)['result']['status'],'rejected')

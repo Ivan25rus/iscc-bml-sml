@@ -339,6 +339,46 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(result['brokerTime'],self.start+self.offset)
         self.assertEqual(self.reads[-1][2:],(self.start+self.offset,self.payload['endTime']+self.offset-1))
 
+    def weekly_gold_fixture(self):
+        base = int(dt.datetime(2025, 8, 31, tzinfo=dt.timezone.utc).timestamp())
+        bars = [dict(time=base + hour * 3600, open=105, high=high, low=low, close=106, tick_volume=100)
+                for hour, high, low in [(24, 110, 100), (26, 125, 95), (151, 500, 80)]]
+        week = [dict(time=base, open=105, high=500, low=80, close=106, tick_volume=300)]
+
+        def copy(symbol, timeframe, start, end):
+            rows = week if timeframe == 10080 else bars if timeframe == 60 else []
+            return [row for row in rows if start.timestamp() <= row['time'] <= end.timestamp()]
+
+        self.mt5.TIMEFRAME_W1 = 10080
+        self.mt5.copy_rates_range = copy
+        start = base + 86400 - self.offset
+        payload = dict(self.payload, symbol='XAUUSD', timeframe='W1', time=start, endTime=start + 5 * 86400)
+        return payload, bars, week
+
+    def test_gold_week_reconciles_session_gaps_and_excludes_hours_outside_tv_window(self):
+        payload, _, _ = self.weekly_gold_fixture()
+        result = read_window(self.mt5, payload, self.offset)
+        self.assertEqual(result, dict(high=125, low=95, brokerTime=payload['time'] + self.offset,
+            method='mt5-h1-week-window', coverageHours=2))
+
+    def test_gold_week_rejects_missing_hour_even_when_extremes_are_unchanged(self):
+        payload, bars, _ = self.weekly_gold_fixture()
+        bars.pop(0)
+        with self.assertRaisesRegex(ValueError, 'does not reproduce'):
+            read_window(self.mt5, payload, self.offset)
+
+    def test_gold_week_rejects_extremes_mismatch_even_when_volume_matches(self):
+        payload, _, week = self.weekly_gold_fixture()
+        week[0]['high'] = 501
+        with self.assertRaisesRegex(ValueError, 'does not reproduce'):
+            read_window(self.mt5, payload, self.offset)
+
+    def test_gold_window_must_fit_in_one_broker_week(self):
+        payload, _, _ = self.weekly_gold_fixture()
+        payload['endTime'] = payload['time'] + 6 * 86400 + 3600
+        with self.assertRaisesRegex(ValueError, 'does not fit'):
+            read_window(self.mt5, payload, self.offset)
+
     def test_missing_zero_quote_minutes_are_allowed_only_with_matching_parent_evidence(self):
         missing=self.minutes.pop(0)
         self.hours[0]['tick_volume']-=missing['tick_volume']

@@ -2,6 +2,13 @@
 const NS='http://www.w3.org/2000/svg';
 const WIDTH=440,HEIGHT=138,TOP=14,BOTTOM=124;
 const positive=value=>Number.isFinite(Number(value)) && Number(value)>0;
+const protectionPriceBasis=side=>side==='sell'?'ask':'bid';
+const minuteStart=at=>Math.floor(at/60000)*60;
+function addPrice(bar,price) {
+  bar[2]=Math.max(bar[2],price);
+  bar[3]=Math.min(bar[3],price);
+  bar[4]=price;
+}
 function snapPrice(value,step) {
   if(!positive(value) || !positive(step))return null;
   const price=Number((Math.round(Number(value)/Number(step))*Number(step)).toFixed(10));
@@ -84,10 +91,10 @@ function createProtectionChart({document,onEdit,onHistoryRetry=()=>{},frames=doc
   `;
   const tools=document.createElement('div');tools.className='chart-tools';
   const caption=document.createElement('span');caption.className='chart-caption';
-  caption.title='Последние 30 реальных минутных баров Bid основного счёта MT5.';
   const choices={},zooms={sl:1,tp:1,partialTp:1},framing={sl:'auto',tp:'level',partialTp:'level'},viewports={sl:null,tp:null,partialTp:null},autoScales={sl:null,tp:null,partialTp:null},viewButtons=[];
   let selected='sl',model=null,identity='',drag=null,pan=null,scale=null;
   let bars=[],barSource='',lastQuoteAt=0,lastQuote=null,lastPaintAt=0,quoteTimer=null,destroyed=false;
+  let historyTickAt=0,liveAskBar=null;
   let barRevision=0,lastPaintKey='',barLayer=null,barClip=null,dragFrame=null;
   const requestFrame=frames?.requestAnimationFrame?.bind(frames) || (callback=>setTimeout(callback,16));
   const cancelFrame=frames?.cancelAnimationFrame?.bind(frames) || clearTimeout;
@@ -169,7 +176,7 @@ function createProtectionChart({document,onEdit,onHistoryRetry=()=>{},frames=doc
       && autoScales.sl && positive(model.current) && (Number(model.current)<autoScales.sl.low || Number(model.current)>autoScales.sl.high))autoScales.sl=null;
     scale=drag?.scale || viewports[selected] || autoScales[selected] || protectionScale({...model,...values,bars},selected,zooms[selected],framing[selected]);
     if(scale && !drag && !viewports[selected])autoScales[selected]=scale;
-    const paintKey=JSON.stringify([width,selected,model.enabled,model.blocked,model.historyState?.loading,
+    const paintKey=JSON.stringify([width,selected,model.basis,model.enabled,model.blocked,model.historyState?.loading,
       model.historyState?.error,values.sl,values.tp,values.partialTp,model.partialPercent,model.partialEnabled,model.entry,model.current,model.side,model.tickSize,
       barRevision,scale?.low,scale?.high,!!pan,!!viewports[selected],framing[selected]]);
     if(paintKey===lastPaintKey)return;
@@ -187,8 +194,9 @@ function createProtectionChart({document,onEdit,onHistoryRetry=()=>{},frames=doc
     property(historyRetry,'hidden',!model.historyState?.error);property(historyRetry,'disabled',!!model.historyState?.loading);
     if(!scale){svg.replaceChildren();return;}
     const span=scale.high-scale.low;
-    text(caption,(span<10?Number(span.toFixed(1)):Math.round(span)).toLocaleString('ru-RU')+' п.'+(bars.length?` · M1 · ${bars.length}`:''));
-    property(caption,'title',`Размах шкалы: ${Number(span.toFixed(2))} пункта. ${selected==='partialTp'?'TP%: масштаб частичного тейка.':selected==='tp'?'TP: запас для дальнего тейка.':framing.sl==='auto' && bars.length?'SL: масштаб по минутным барам.':'SL: масштаб выбранного стопа.'} ${bars.length?'Реальные бары Bid основного счёта MT5; время — Нью-Йорк.':'История M1 загружается; линия содержит только наблюдавшиеся цены.'}`);
+    const quoteLabel=model.basis==='ask'?'Ask':'Bid';
+    text(caption,(span<10?Number(span.toFixed(1)):Math.round(span)).toLocaleString('ru-RU')+` п. · M1${bars.length?` · ${bars.length}`:''} · ${quoteLabel}`);
+    property(caption,'title',`Размах шкалы: ${Number(span.toFixed(2))} пункта. ${selected==='partialTp'?'TP%: масштаб частичного тейка.':selected==='tp'?'TP: запас для дальнего тейка.':framing.sl==='auto' && bars.length?'SL: масштаб по минутным барам.':'SL: масштаб выбранного стопа.'} ${bars.length?`Минутные бары ${quoteLabel} основного счёта MT5. Время — Нью-Йорк.`:`Ожидаем историю M1 ${quoteLabel}.`}`);
     const y=price=>TOP+(scale.high-Number(price))/(scale.high-scale.low)*(BOTTOM-TOP);
     const children=[];
     for(const ratio of [.25,.5,.75])children.push(node('line',{x1:8,x2:width-8,y1:TOP+ratio*(BOTTOM-TOP),y2:TOP+ratio*(BOTTOM-TOP),stroke:'#27272a','stroke-width':.6}));
@@ -223,7 +231,7 @@ function createProtectionChart({document,onEdit,onHistoryRetry=()=>{},frames=doc
       }
       syncChildren(barLayer,barChildren);children.push(barLayer);
     }
-    const levels=[['entry',model.entry,'Вход','#8b8b94'],['current',model.current,'Цена','#d4d4d8'],['sl',values.sl,'SL','#f87171'],['tp',values.tp,'TP','#4ade80'],['partialTp',values.partialTp,`TP${model.partialPercent || 50}%`,'#fbbf24']].filter(([,value])=>positive(value));
+    const levels=[['entry',model.entry,'Вход','#8b8b94'],['current',model.current,quoteLabel,'#d4d4d8'],['sl',values.sl,'SL','#f87171'],['tp',values.tp,'TP','#4ade80'],['partialTp',values.partialTp,`TP${model.partialPercent || 50}%`,'#fbbf24']].filter(([,value])=>positive(value));
     const labels=new Map(),ordered=[...levels].sort((a,b)=>y(a[1])-y(b[1]));
     let previous=-8;
     for(const [key,value] of ordered){const labelY=Math.max(10,y(value),previous+18);labels.set(key,labelY);previous=labelY;}
@@ -325,45 +333,69 @@ function createProtectionChart({document,onEdit,onHistoryRetry=()=>{},frames=doc
   });
   const observer=document.defaultView?.ResizeObserver?new document.defaultView.ResizeObserver(()=>{if(element.getClientRects().length)paint();}):null;
   observer?.observe(svg);
+  function trimBars(){
+    bars=bars.slice(-30);
+    const present=new Set(bars.map(row=>row[0]));
+    for(const key of barNodes.keys())if(!present.has(key))barNodes.delete(key);
+  }
   return {element,update(next){
-    if(next.identity!==identity){
+    const basis=protectionPriceBasis(next.side);
+    if(next.identity!==identity || basis!==model?.basis){
       clearTimeout(quoteTimer);quoteTimer=null;lastPaintKey='';barNodes.clear();barLayer?.replaceChildren();
       identity=next.identity;bars=[];barSource='';lastQuoteAt=lastPaintAt=0;lastQuote=null;drag=pan=null;selected='sl';zooms.sl=zooms.tp=zooms.partialTp=1;viewports.sl=viewports.tp=viewports.partialTp=autoScales.sl=autoScales.tp=autoScales.partialTp=null;framing.sl='auto';framing.tp=framing.partialTp='level';
+      historyTickAt=0;liveAskBar=null;
     }
     const history=next.minuteHistory;
-    if(history && history.capturedAt!==barSource && Array.isArray(history.bars)) {
+    if(history && (history.basis ?? 'bid')===basis && history.capturedAt!==barSource && Array.isArray(history.bars)) {
       if(!bars.length && history.bars.length && !drag && !pan)autoScales.sl=null;
       bars=history.bars.slice(-30).map(row=>row.slice());barSource=history.capturedAt;
       const last=bars.at(-1);
-      // A slow history reply cannot roll a newer tick back. Never extend the
-      // preceding minute with a tick from a minute not supplied by MT5 yet.
-      if(lastQuote && last && Math.floor(lastQuote.at/60000)*60===last[0]
+      if(basis==='ask'){
+        historyTickAt=history.lastTickAt;
+        if(liveAskBar && lastQuoteAt>historyTickAt && last){
+          if(liveAskBar[0]>last[0])bars.push(liveAskBar.slice());
+          else if(liveAskBar[0]===last[0]){
+            last[2]=Math.max(last[2],liveAskBar[2]);
+            last[3]=Math.min(last[3],liveAskBar[3]);
+            last[4]=liveAskBar[4];
+          }
+        }
+      }else if(lastQuote && last && minuteStart(lastQuote.at)===last[0]
         && (!Number.isFinite(history.capturedAt) || lastQuote.at>history.capturedAt)){
-        last[2]=Math.max(last[2],lastQuote.bid);last[3]=Math.min(last[3],lastQuote.bid);last[4]=lastQuote.bid;
+        addPrice(last,lastQuote.price);
       }
-      const present=new Set(bars.map(row=>row[0]));for(const key of barNodes.keys())if(!present.has(key))barNodes.delete(key);
+      trimBars();
       barRevision++;
     }
-    model={...next,enabled:next.enabled===true && positive(next.tickSize)};
+    model={...next,basis,enabled:next.enabled===true && positive(next.tickSize)};
     if(selected==='partialTp' && !model.partialEnabled){selected='sl';drag=pan=null;}
-    // The Bid bar and its price marker always use the same accepted snapshot.
-    // General position refreshes must not overwrite this with a slower price.
     if(bars.length)model.current=bars.at(-1)[4];
-    else if(lastQuote)model.current=lastQuote.bid;
+    else if(lastQuote || basis==='ask')model.current=lastQuote?.price;
     if(!model.enabled)drag=pan=null;
     element.hidden=!next.position;
     paint();
-  },quote({bid,at}){
-    if(destroyed || element.hidden || !positive(bid) || !Number.isFinite(at) || at<=lastQuoteAt)return;
-    lastQuoteAt=at;lastQuote={bid:Number(bid),at};
-    const last=bars.at(-1);
-    if(last && Math.floor(at/60000)*60!==last[0])return;
-    if(model.current===Number(bid) && (!last || last[4]===Number(bid)))return;
-    model.current=Number(bid);
-    if(last){last[2]=Math.max(last[2],bid);last[3]=Math.min(last[3],bid);last[4]=Number(bid);barRevision++;}
+  },quote({bid,ask,at}){
+    if(destroyed || element.hidden || !model || !Number.isFinite(at) || at<=lastQuoteAt)return;
+    const useAsk=model.basis==='ask',price=Number(useAsk?ask:bid);
+    if(!positive(price) || (useAsk && at<=historyTickAt))return;
+    lastQuoteAt=at;lastQuote={price,at};
+    const minute=minuteStart(at);
+    let last=bars.at(-1);
+    const startsAskMinute=useAsk && last && minute>last[0];
+    if(useAsk){
+      if(liveAskBar?.[0]===minute)addPrice(liveAskBar,price);
+      else liveAskBar=[minute,price,price,price,price];
+      if(startsAskMinute){
+        last=liveAskBar.slice();bars.push(last);trimBars();barRevision++;
+      }
+    }
+    if(last && minute!==last[0])return;
+    if(!startsAskMinute && model.current===price && (!last || last[4]===price))return;
+    model.current=price;
+    if(last && last[4]!==price){addPrice(last,price);barRevision++;}
     const remaining=250-(Date.now()-lastPaintAt);
     if(remaining<=0)paint();
     else if(quoteTimer===null){quoteTimer=setTimeout(()=>{quoteTimer=null;paint();},remaining);quoteTimer.unref?.();}
   },cancel,destroy(){destroyed=true;cancelDragFrame();clearTimeout(quoteTimer);quoteTimer=null;observer?.disconnect();barNodes.clear();drag=pan=null;}};
 }
-module.exports={createProtectionChart,snapPrice,chartScale,protectionScale,priceAt,zoomScale};
+module.exports={createProtectionChart,protectionPriceBasis,snapPrice,chartScale,protectionScale,priceAt,zoomScale};

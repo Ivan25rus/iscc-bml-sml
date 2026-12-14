@@ -5,6 +5,7 @@ import pathlib
 import sys
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent))
 import test_account_controls as controls
@@ -73,6 +74,101 @@ class ParentPartialCloseTests(unittest.TestCase):
             with self.subTest(value=value),self.assertRaises(ValueError):
                 f.engine.close_position(self.command(f,percent=value))
         self.assertEqual([len(native.sent) for native in f.natives],counts)
+
+    def test_late_partial_recovery_requires_history_and_preserves_receipt(self):
+        for percent in (25,50):
+            with self.subTest(percent=percent):
+                self.check_late_partial(percent)
+
+    def check_late_partial(self,percent):
+        from test_close_reconciliation import CloseReconciliationTests
+        f,_=self.model()
+        native=f.natives[1]
+        CloseReconciliationTests.complete_opening_history(native)
+        opened={p.identifier:copy.copy(p) for p in native.positions}
+        account='900000001'
+        shard=f.engine.shards[account]
+        original=shard._owned_close_view
+        before=[]
+        def delayed(*args,**kwargs):
+            if kwargs.get('preflight'):
+                before.extend(original(*args,**kwargs))
+            return before
+        command=self.command(f,percent=percent)
+        with patch.object(shard,'_owned_close_view',side_effect=delayed), \
+                patch('chunk_entry.close_proof_checks',return_value=iter([])):
+            reply=f.engine.close_position(command)
+        self.assertEqual(reply['result']['accountResults'][account]['status'],'unknown')
+        counts=[len(native.sent) for native in f.natives]
+        load=lambda:shard._load(f.payload['id'])[2]
+        pending=load()['closurePending']
+        self.assertIn('pendingPartialProof',load())
+        receipt=shard._closure_receipt(pending)
+        if percent==50:
+            self.assertFalse(shard.reconcile_closed_position(pending,f.payload['id']))
+            for deal in native.history_deals:
+                if deal.entry==1:
+                    position=opened[deal.position_id]
+                    deal.ticket,deal.order=position.ticket*100+2,position.ticket
+                    deal.type,deal.price=1-position.type,position.sl
+        call=shard._call
+        def missing_history(account,method,*args):
+            if method=='entry_position_remainder': raise ValueError('History unavailable')
+            return call(account,method,*args)
+        with patch.object(shard,'_call',side_effect=missing_history):
+            self.assertFalse(shard.reconcile_closed_position(pending,f.payload['id']))
+            self.assertEqual(load()['closurePending'],pending)
+        self.assertTrue(shard.reconcile_closed_position(pending,f.payload['id']))
+        state=load()
+        self.assertNotIn('closurePending',state)
+        self.assertNotIn('pendingPartialProof',state)
+        self.assertEqual(state['positionLifecycle'],'open')
+        self.assertTrue(state['accounts'][account]['userStopped'])
+        self.assertEqual(shard._closure_receipt(pending),receipt)
+        self.assertEqual(counts,[len(native.sent) for native in f.natives])
+        self.assertEqual(f.engine.close_position(self.command(f,'next'))['result']['status'],'ok')
+
+    def test_partial_visible_after_550ms_uses_only_one_send(self):
+        f,_=self.model()
+        shard=f.engine.shards['900000001']
+        row=dict(ticket='123',status='open',volume=3.1)
+        plan=dict(volume=.7,remaining=2.4,volumes={'123':.7})
+        reply=dict(account='900000001',server=shard.bridge.config['server'],result=dict(
+            status='ok',operation='close',retcode=10009,providerOrderId='456',
+            ticket='123',filledVolume=.7,fillPrice=0))
+        now=0.
+        def sleep(delay):
+            nonlocal now
+            now+=delay
+        with patch('async_parent_close.time') as clock, patch.object(shard,'_call',return_value=reply) as send, \
+                patch.object(shard,'_owned_close_view',side_effect=lambda *args:[row if now<.55 else dict(row,volume=2.4)]):
+            clock.monotonic.side_effect=lambda:now
+            clock.sleep.side_effect=sleep
+            result=shard._close_account_positions('partial',f.payload,{},'900000001',[row],plan,{})
+            self.assertEqual(result['status'],'ok',result)
+            self.assertAlmostEqual(now,.75)
+            send.assert_called_once()
+
+    def test_partial_done_before_snapshot_never_resends(self):
+        f,_=self.model()
+        shard=f.engine.shards['900000001']
+        account='900000001'
+        rows=[dict(ticket='123',status='open',volume=3.1)]
+        plan=dict(volume=.7,remaining=2.4,volumes={'123':.7})
+        reply=dict(account=account,server=shard.bridge.config['server'],result=dict(
+            status='ok',operation='close',retcode=10009,providerOrderId='456',
+            ticket='123',filledVolume=.7,fillPrice=0))
+        for volumes,valid,expected,reads in [([3.1,2.4],True,'ok',2),([2.3],True,'unknown',1),
+                ([3.1,3.1,3.1],True,'unknown',3),([3.1],False,'unknown',1)]:
+            reply['result']['retcode']=10009 if valid else 10008
+            snapshots=[[dict(rows[0],volume=v)] for v in volumes]
+            with patch.object(shard,'_call',return_value=reply) as send, \
+                    patch.object(shard,'_owned_close_view',side_effect=snapshots) as read, \
+                    patch('chunk_entry.close_proof_checks',return_value=iter([None,None])):
+                result=shard._close_account_positions('partial',f.payload,{},account,rows,plan,{})
+                self.assertEqual(result['status'],expected,result)
+                self.assertEqual(read.call_count,reads)
+                send.assert_called_once()
 
 
 class PartialPlanTests(unittest.TestCase):

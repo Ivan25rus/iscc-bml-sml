@@ -215,7 +215,7 @@ class NativeReconciliationTests(unittest.TestCase):
             for bridge,native in zip(f.bridges,f.natives):
                 guard = bridge.guard_chunk_request
                 armed = [True]
-                def moving(payload, request, guard=guard, native=native, armed=armed):
+                def moving(payload, request, timing=None, guard=guard, native=native, armed=armed):
                     if payload['type']=='limit' and armed[0]:
                         armed[0]=False
                         f.quote(native,25001. if side=='buy' else 24999.)
@@ -226,12 +226,12 @@ class NativeReconciliationTests(unittest.TestCase):
                             return read_tick(*args)
                         native.symbol_info_tick=counted
                         try:
-                            result=guard(payload,request)
+                            result=guard(payload,request, timing)
                             self.assertEqual(count[0],1,'Repricing reuses the mandatory native quote')
                             return result
                         finally:
                             native.symbol_info_tick=read_tick
-                    return guard(payload,request)
+                    return guard(payload,request, timing)
                 bridge.guard_chunk_request=moving
             f.engine.arm(f.payload)
             final=self.pump(f,lambda s:s['phase'] in ('completed','stopped'))
@@ -305,14 +305,14 @@ class IsolatedNativeRecoveryTests(unittest.TestCase):
         guard, execute = bridge.guard_chunk_request, bridge.execute
         checks, attempts, lost = [], [], []
 
-        def move_quote(payload, request):
+        def move_quote(payload, request, timing=None):
             if payload.get('type') == 'market' and not lost:
                 identifier = payload['id']
                 self.assertFalse(bridge.db.in_transaction)
                 self.assertEqual(bridge._request_receipt(identifier)['status'], 'unknown')
                 checks.append(identifier)
                 f.quote(native, 25007.)
-            return guard(payload, request)
+            return guard(payload, request, timing)
 
         def drop_refusal(operation, payload, *args, **kwargs):
             if operation == 'place' and payload.get('type') == 'market':

@@ -5,7 +5,7 @@ const {validateTrackedEntry}=require('./manualEntry');
 const {calculateMarketZoneTradePlan,resolveMarketChunkPercent}=require('./marketZone');
 const {freshExecutionSnapshot,entrySpecification}=require('../mt5-vps/quoteSnapshot');
 const {primaryRisk,capturePrimaryRisk}=require('../mt5-vps/primaryRisk');
-const {CAPABILITY,PRIMARY_RISK_CAPABILITY}=require('../mt5-vps/entryAdmission');
+const {CAPABILITY,PRIMARY_RISK_CAPABILITY,GOLD_PRIMARY_SINGLE_ORDER_CAPABILITY}=require('../mt5-vps/entryAdmission');
 const {GOLD_ENTRY_CAPABILITY}=require('../mt5-vps/tradingSymbols');
 const {captureEntrySettings}=require('../mt5-vps/chunkEntryClient');
 const {keepsLtLevel,openIndexSymbols,hasEntryPosition,isOpenPosition,freshPositionAt}=require('../mt5-vps/cardIdentity');
@@ -115,6 +115,10 @@ function createChunkAdmission({getAdapter,readAccountOrders,getGroups,getConfig,
         // quantity limit still disables entry, and an explicit Max lot still applies.
         const useBrokerGoldVolume=nativeRisk && ticker==='XAUUSD' && adapter.capabilities.includes(GOLD_ENTRY_CAPABILITY)
           && (quantityLimit==null || quantityLimit>0);
+        const singleGoldOrder=nativeRisk && ticker==='XAUUSD' && adapter.config.singleGoldOrder===true
+          && !entrySettings.excludePrimary && (quantityLimit==null || quantityLimit>0);
+        if (singleGoldOrder && !adapter.capabilities.includes(GOLD_PRIMARY_SINGLE_ORDER_CAPABILITY))
+          throw Error('Обнови VPS для набора XAUUSD одной заявкой');
         const {riskUsd,balanceRisk}=policy.mode==='balance' && !nativeRisk
           ? await capturePrimaryRisk(adapter,payload.riskUsd) : {riskUsd:payload.riskUsd};
         const snapshotStarted=performance.now();let snapshot;
@@ -150,7 +154,7 @@ function createChunkAdmission({getAdapter,readAccountOrders,getGroups,getConfig,
           ...(nativeRisk ? {primaryRiskRequest:{account:primaryAccount,percent:policy.percent,
             quantityStep:Number(args.minLot),minQty:Number(snapshot.metadata.minQty ?? args.minLot),
             maxQty:Number(snapshot.metadata.maxQty),pointValue:Number(args.lot),maxLot:Number(args.maxLot),
-            ...(!useBrokerGoldVolume ? {quantityLimit} : {})}} : {}),
+            ...(singleGoldOrder ? {singleOrder:true} : !useBrokerGoldVolume ? {quantityLimit} : {})}} : {}),
           ...(balanceRisk ? {balanceRisk} : {}),
           ...(plan.executionPolicy==='hybrid-market-limit-v1' ? {fillPriority:defaults.fillPriority} : {})};
         preparation.planValidationMs=elapsed(planStarted);

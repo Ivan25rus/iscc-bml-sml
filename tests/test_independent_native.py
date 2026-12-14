@@ -151,17 +151,19 @@ class IndependentNativeTests(unittest.TestCase):
         f = self.fixture()
         original = f.bridge.guard_chunk_request
         calls = []
-        def check(payload, request):
+        def check(payload, request, timing=None):
             calls.append(True)
             if len(calls) == 2:
                 f.mt5.tick.bid, f.mt5.tick.ask = 24999.8, 25000.
-            return original(payload, request)
+            return original(payload, request, timing)
         f.bridge.guard_chunk_request = check
         payload = self.support(f)
         result = f.bridge.execute('place', payload)['result']
         self.assertEqual(result['status'], 'rejected', result)
         self.assertEqual(result['entryDiagnostics']['ask'], 25000.)
         saved = json.loads(f.bridge.db.execute('SELECT result FROM requests WHERE id=?', (payload['id'],)).fetchone()[0])
+        self.assertGreaterEqual(saved['timings']['server']['finalGuard']['quoteMs'], 0)
+        self.assertGreaterEqual(saved['timings']['server']['finalGuard']['priceAndRiskMs'], 0)
         self.assertEqual(saved['entryDiagnostics'], result['entryDiagnostics'])
         self.assertEqual(f.mt5.sent, [])
 

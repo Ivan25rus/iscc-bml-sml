@@ -6,11 +6,12 @@ const {validateTrackedEntry,availableLtLevels}=require('./services/levelOrder/ma
 const {NEAREST_TRACKED_LEVEL_PLACEHOLDER,normalizeLevelPlaceholder}=require('./services/levelOrder/provider');
 const nativeIndexPositions=new Map();
 const {unfilledEntryCanReset,closedSnapshotCanReplace}=require('./services/mt5-vps/entryLifecycle');
-const {EntryCloseControl,pendingEntryCloseConfirmation}=require('./services/mt5-vps/entryCloseControl');
-const {retainControlEntry}=require('./services/mt5-vps/entryControlState');
+const {EntryCloseControl,liveEntryCloseConfirmation,pendingEntryCloseConfirmation}=require('./services/mt5-vps/entryCloseControl');
+const {retainControlEntry,entryClosePrices}=require('./services/mt5-vps/entryControlState');
 const chunkCloseControl=new EntryCloseControl();
 const chunkCloseUnknown=new Set();
 const chunkCloseConfirmations=new Map();
+const chunkCloseInFlight=new Set();
 let chunkEntriesRefreshing=false;
 let chunkEntriesReadWaiters=[];
 const chunkEntryChecks=new Set();
@@ -225,7 +226,7 @@ function createLevelOrderBody(row, key, $pointSize) {
   let tracksLevel = row.followNearestLT || normalizeLevelPlaceholder(saved.level) === NEAREST_TRACKED_LEVEL_PLACEHOLDER;
   let trackedPreview = trackedLevelPreviews.get(trackedTickerKey(row.ticker));
   const allowsMarketEntry = isLiveIndexCard(row) && (tracksLevel || row.separateLt);
-  let marketGroups = [], marketReadyAt = 0, marketWarming = false;
+  let marketReadyAt = 0, marketWarming = false;
   if ($pointSize) $pointSize.value = saved.pointSize || '';
 
   const line = el('div','quad-line level-order-line');
@@ -314,7 +315,9 @@ function createLevelOrderBody(row, key, $pointSize) {
     marketWarming=true;
     ipcRenderer.invoke('mt5-vps:prepare-entry').then(result=>{
       if (!result?.ok) throw Error(result?.reason || 'Нет связи MT5');
-      marketGroups=result.groups || [];marketReadyAt=Date.now();
+      // The reply can belong to a preparation started before a group update.
+      if (!hasMarketGroupsUpdate) marketGroups=result.groups || [];
+      marketReadyAt=Date.now();
     }).catch(()=>{marketReadyAt=Date.now();})
       .finally(()=>{marketWarming=false;if(cardByKey(key)?.contains($level))body.validate();});
   }
@@ -412,7 +415,8 @@ function createLevelOrderBody(row, key, $pointSize) {
       else setChanged($level,'title',row.separateLt ? 'Отслеживает ближайший незанятый уровень ЛТ'
         : tracksLevel ? trackedLevelReason() || 'Ближайший уровень LT: переключается автоматически.' : 'Ручной уровень');
       const progress=chunkDisplayEntry(key,entry);
-      const closeConfirmation=chunkCloseConfirmations.get(entry?.id);
+      const closeConfirmation=chunkCloseConfirmations.get(entry?.id)
+        || (chunkCloseInFlight.has(entry?.id) && liveEntryCloseConfirmation(progress));
       const accounts=closeConfirmation ? closeConfirmation.accounts.split('\n').map(line=>
         line.replace(/^\d+(?= ·)/,displayMT5Account)).join('\n') : chunkAccountText(progress);
       const pendingLimit=entry?.livePendingOrders?.length>0 || progress && !chunkTerminalPhases.has(progress.phase)
@@ -506,10 +510,11 @@ function createLevelOrderBody(row, key, $pointSize) {
         const {disabled,checking}=closeControl,entryId=entry.id;
         circle.style.display='inline-block';circle.className='card__status card__status--executing';circle.textContent='';
         circle.style.cursor=disabled?'wait':'pointer';circle.style.opacity=disabled?'.45':'1';
-        circle.title=disabled?'Закрытие временно недоступно: проверяем состояние набора'
+        circle.title='';
+        const closeLabel=disabled?'Закрытие временно недоступно: проверяем состояние набора'
           :checking?'Проверить состояние и закрыть весь набор БМЛ/СМЛ на всех связанных счетах'
           :'Закрыть весь набор БМЛ/СМЛ на всех связанных счетах';
-        circle.setAttribute('role','button');circle.setAttribute('aria-label',circle.title);
+        circle.setAttribute('role','button');circle.setAttribute('aria-label',closeLabel);
         circle.setAttribute('aria-disabled',String(disabled));circle.tabIndex=disabled?-1:0;
         circle.onclick=event=>{event?.stopPropagation?.();if(!disabled)closeChunkPosition(key,entryId);};
         circle.onkeydown=event=>{if(!disabled && ['Enter',' '].includes(event.key)){event.preventDefault();event.stopPropagation();closeChunkPosition(key,entryId);}};
@@ -783,6 +788,7 @@ async function closeChunkPosition(key,expectedEntryId) {
   if(!control.visible || control.disabled)return;
   const clickAt=Date.now();
   chunkEntryBusy.add(key);
+  chunkCloseInFlight.add(entry.id);
   let checkClose=false;
   try {
     const closing=ipcRenderer.invoke('level-order:close-chunks',{entryId:entry.id,symbol:entry.symbol,clickAt});
@@ -793,7 +799,8 @@ async function closeChunkPosition(key,expectedEntryId) {
     const current=chunkEntriesByKey.get(key);
     if(result?.status==='ok' && result.entry?.hasOpenPositions===false) {
       current.positionLifecycle='closed';releaseChunkEntryAfterClose(key);
-      toast('Весь набор закрыт на связанных счетах.');
+      const exits=Object.entries(entryClosePrices(result)).map(([account,price])=>`${displayMT5Account(account)} по ${price}`).join(' · ');
+      toast(exits ? `Весь набор закрыт. ${exits}` : 'Весь набор закрыт на связанных счетах.');
     } else {
       const confirmation=pendingEntryCloseConfirmation(entry,result);
       if(confirmation){chunkCloseConfirmations.set(entry.id,confirmation);checkClose=true;}
@@ -807,7 +814,7 @@ async function closeChunkPosition(key,expectedEntryId) {
     chunkCloseUnknown.add(entry.id);
     current.phase='unknown';current._readError='Нет подтверждения закрытия: '+(error?.message || error)+'. Повтор не отправляется.';
     toast(current._readError);
-  } finally {chunkEntryBusy.delete(key);paintChunkEntry(key);}
+  } finally {chunkCloseInFlight.delete(entry.id);chunkEntryBusy.delete(key);paintChunkEntry(key);}
   if(checkClose)await verifyChunkEntry(key,{automatic:true,expectedEntryId:entry.id});
 }
 

@@ -1,16 +1,21 @@
 const { createHash } = require('crypto');
 
-const { DEFAULT_SOURCES, sourceMap, sourceLayouts, brokerName, mappings } = require('./candle-mappings');
+const { DEFAULT_SOURCES, sourceMap, sourceLayouts, layoutSelection, layoutIds, allowsLayout, brokerName, mappings } = require('./candle-mappings');
 const GROUP_KEYS = { USTEC: 'TV → MT5 · USTEC', SPX500: 'TV → MT5 · SPX500' };
 const OWNER = 'tv-mt5-candles';
 const SYNC_INTERVAL_MS = 1000;
+const HISTORY_RETRY_GUARD_MS = 200;
+const EARLY_INDICATOR_INTERVAL_MS = 500;
+const EARLY_INDICATOR_WINDOW_MS = 1500;
 const SYNC_BATCH_SIZE = 4;
+const STANDARD_SPREAD = Object.freeze({});
 const LEVEL_WARNING_MS = 30_000;
 const WARNING_HISTORY_LIMIT = 50;
 
 function validWarningHistoryEntry(row) {
   return typeof row?.id === 'string' && /^[a-f0-9]{24}$/.test(row.id)
-    && typeof row.symbol === 'string' && row.symbol.length > 0 && row.symbol.length <= 60 && Number.isSafeInteger(row.at)
+    && typeof row.symbol === 'string' && row.symbol.length > 0 && row.symbol.length <= 60
+    && Number.isSafeInteger(row.at)
     && row.at > 0 && row.at <= 8.64e15
     && [row.referencePrice, row.mappedPrice, row.threshold].every(value => Number.isFinite(value) && value > 0)
     && Math.abs(row.referencePrice - row.mappedPrice) > row.threshold;
@@ -22,13 +27,17 @@ function levelWarning(row, config) {
     || row.rangeSide || row.backgroundRange) return null;
   const referencePrice = row.sourcePrice, mappedPrice = row.price;
   if (![referencePrice, mappedPrice].every(price => Number.isFinite(price) && price > 0)) return null;
-  const spread = mappings(config).find(mapping => mapping.enabled && mapping.sourceSymbol === row.sourceSymbol
-    && mapping.mt5Symbol === row.symbol && (!mapping.sourceLayout || mapping.sourceLayout === row.sourceLayout))?.standardSpread;
-  if (!(spread > 0)) return null;
+  const mapping = mappings(config).find(pair => pair.enabled && pair.sourceSymbol === row.sourceSymbol
+    && pair.mt5Symbol === row.symbol && allowsLayout(layoutSelection(pair), row.sourceLayout));
+  if (!mapping) return null;
+  const defaultSpread = Object.hasOwn(STANDARD_SPREAD, row.symbol) ? STANDARD_SPREAD[row.symbol] : 0;
+  const spread = mapping.standardSpread ?? defaultSpread;
+  if (spread <= 0) return null;
   const threshold = 2 * spread;
   const rounding = 4 * Number.EPSILON * Math.max(referencePrice, mappedPrice);
   if (Math.abs(mappedPrice - referencePrice) <= threshold + rounding) return null;
-  const anchor = [row.id, row.sourceSymbol, row.symbol, row.timeframe, row.time, row.endTime, row.side, referencePrice, mappedPrice, threshold];
+  const anchor = [row.id, row.sourceSymbol, row.symbol, row.timeframe, row.time, row.endTime, row.side, referencePrice, mappedPrice];
+  if (spread !== defaultSpread) anchor.push(threshold);
   const id = createHash('sha256').update(JSON.stringify(anchor)).digest('hex').slice(0, 24);
   return { id, symbol: row.symbol, referencePrice, mappedPrice, threshold };
 }
@@ -101,17 +110,21 @@ function candleKey(symbol, tf, time) { return `${symbol}|${tf}|${time}`; }
 class CandleLevelSync {
   constructor({ getConfig = () => ({}), getAdapter, publish = async () => {}, persist = async () => {},
     initial = {}, onStatus = () => {}, onNeedBars = () => {}, diagnose = () => {}, clock = Date.now,
-    setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+    setTimer = setTimeout, clearTimer = clearTimeout,
+    displayOnlyDrawings = new Map() } = {}) {
     this.getConfig = getConfig; this.getAdapter = getAdapter; this.publish = publish;
     this.persist = persist; this.onStatus = onStatus; this.onNeedBars = onNeedBars; this.clock = clock;
+    this.displayOnlyDrawings = displayOnlyDrawings;
     this.setTimer = setTimer; this.clearTimer = clearTimer;
     this.started = false; this.timer = null; this.timerAt = Infinity; this.wakePending = false;
     this.indicatorReadAt = 0;
+    this.earlyIndicatorUntil = 0;
     this.records = new Map(); this.bars = new Map(); this.busy = false; this.closed = false;
     this.dirty = false; this.publishNeeded = false; this.lastError = null;
     this.networkFailures = 0; this.networkRetryAt = 0; this.mappingSignature = null;
     this.inventories = new Map(); this.missingSources = new Map(); this.openCharts = null;
     this.awaitingSources = new Set();
+    this.ltOrigins = new Map();
     this.checkRestoredRemovals = false;
     this.diagnose=diagnose;this.delayStates=new Map();this.publishedDiagnostics=new Map();
     this.levelDifferences = new Map();
@@ -120,6 +133,7 @@ class CandleLevelSync {
     for (const row of initial.records || []) {
       if (row && /^[a-f0-9]{24}$/.test(row.id || '') && /^[A-Za-z0-9_.:-]{1,160}$/.test(row.sourceId || '')
         && Number.isSafeInteger(row.revision) && row.revision > 0) {
+        if (row.sourceSymbol && this.displayOnlyDrawings.get(row.sourceId) === row.sourceSymbol) continue;
         // One bounded retry after upgrading the exact-window history reader.
         // The source anchor stays unchanged; the VPS must prove the price anew.
         const recoverHistory=!row.removed && row.phase==='error' && row.historyReaderRecovery!==1
@@ -140,6 +154,7 @@ class CandleLevelSync {
             restoredPrice:false,price:null,reason:null,nextAttemptAt:0,requestRetryAt:0,requestFailures:0,requestError:null} : {}) });
         if(recoverHistory)this.dirty=true;
         if (!row.removed && (!row.backgroundRange || row.nativeSourceId)) this.awaitingSources.add(row.sourceId);
+        if (restoredPrice) this.ltOrigins.set(row.sourceId, {symbol:row.symbol, price:row.price});
       }
     }
     this.publishNeeded = this.records.size > 0;
@@ -194,7 +209,7 @@ class CandleLevelSync {
   requiredBars() {
     const layouts = sourceLayouts(this.getConfig());
     return [...this.records.values()].filter(row => !row.removed && row.sourceSymbol && row.timeframe
-      && (!layouts[row.sourceSymbol] || row.sourceLayout === layouts[row.sourceSymbol])
+      && allowsLayout(layouts[row.sourceSymbol], row.sourceLayout)
       && Number.isSafeInteger(row.time) && row.time > 0 && (!row.side || !row.endTime))
       .map(row => ({ symbol: row.sourceSymbol, interval: row.timeframe, time: row.time }));
   }
@@ -228,11 +243,12 @@ class CandleLevelSync {
     const now = this.clock(), observedAt = Number(readStartedAt);
     const layouts = sourceLayouts(this.getConfig());
     if (!Number.isFinite(observedAt) || observedAt > now || now - observedAt > 30000) return;
-    for (const [scope, entries] of this.inventories) {
-      if (![...entries.values()].some(entry => now - entry.observedAt <= 30000)) this.inventories.delete(scope);
+    for (const [scope, entry] of this.inventories) {
+      if (now - entry.observedAt > 30000) this.inventories.delete(scope);
     }
     const symbols = new Map();
-    if (inventory.complete === true && Array.isArray(inventory.symbols) && inventory.symbols.length <= 32) {
+    const complete = inventory.complete === true && Array.isArray(inventory.symbols) && inventory.symbols.length <= 32;
+    if (complete) {
       for (const entry of inventory.symbols) {
         // A pending deletion belonging to another proven source symbol cannot
         // invalidate this symbol's inventory after a chart symbol switch.
@@ -241,7 +257,7 @@ class CandleLevelSync {
           && entry.pendingSaveIds.every(id => {
             const row = typeof id === 'string' && this.sourceRecord(id);
             return row && row.sourceSymbol && row.sourceSymbol !== entry.symbol
-              && (layouts[row.sourceSymbol] ? layouts[row.sourceSymbol] === inventory.scope
+              && (layouts[row.sourceSymbol] ? allowsLayout(layouts[row.sourceSymbol], inventory.scope)
                 : row.chartScopes?.includes(inventory.scope))
               && (row.sourceLayout === inventory.scope || row.chartScopes?.includes(inventory.scope));
           });
@@ -251,14 +267,17 @@ class CandleLevelSync {
         symbols.set(entry.symbol, { ids: new Set(entry.ids), observedAt });
       }
     }
-    this.inventories.delete(inventory.scope); this.inventories.set(inventory.scope, symbols);
+    this.inventories.delete(inventory.scope); this.inventories.set(inventory.scope, {
+      symbols, observedAt, complete,
+      visibleSymbols: new Set(complete ? inventory.symbols.map(entry => entry?.symbol) : [])
+    });
     while (this.inventories.size > 64) this.inventories.delete(this.inventories.keys().next().value);
     for (const row of this.records.values()) {
       if (row.removed) { this.missingSources.delete(row.sourceId); continue; }
       if (row.backgroundRange && !row.nativeSourceId) continue;
       const nativeId = row.nativeSourceId || row.sourceId;
-      const authority = layouts[row.sourceSymbol];
-      if (authority && inventory.scope !== authority) continue;
+      const authority = layouts[row.sourceSymbol], selected = layoutIds(authority);
+      if (!allowsLayout(authority, inventory.scope)) continue;
       const current = symbols.get(row.sourceSymbol);
       if (current?.ids.has(nativeId)) {
         const origins = Array.isArray(row.chartScopes) ? row.chartScopes : [];
@@ -276,23 +295,36 @@ class CandleLevelSync {
       if (tabs && (!tabs.complete || now - tabs.observedAt > 30000)) {
         this.missingSources.delete(row.sourceId); continue;
       }
-      const origins = authority ? (tabs && !tabs.scopes.has(authority) ? [] : [authority])
-        : tabs ? row.chartScopes.filter(scope => tabs.scopes.has(scope)) : row.chartScopes;
+      const candidates = authority ? selected : row.chartScopes;
+      const origins = tabs ? candidates.filter(scope => tabs.scopes.has(scope)) : candidates;
       if (!origins.length) { this.missingSources.delete(row.sourceId); continue; }
-      const proofs = origins.map(scope => this.inventories.get(scope)?.get(row.sourceSymbol));
-      if (proofs.some(proof => !proof || now - proof.observedAt > 30000 || proof.ids.has(nativeId)
+      const knownOrigin = scope => row.sourceLayout === scope || row.chartScopes?.includes(scope);
+      if (selected.length > 1 && selected.some(knownOrigin) && !origins.some(knownOrigin)) {
+        this.missingSources.delete(row.sourceId); continue;
+      }
+      const proofs = origins.map(scope => {
+        const view = this.inventories.get(scope);
+        const proof = view?.symbols.get(row.sourceSymbol);
+        // A selected layout without this instrument is neutral for a line
+        // it has never shown. It cannot prove deletion on its own.
+        if (!proof && selected.length > 1 && view?.complete && !view.visibleSymbols.has(row.sourceSymbol) && !knownOrigin(scope))
+          return { observedAt: view.observedAt };
+        return proof;
+      });
+      if (proofs.some(proof => !proof || now - proof.observedAt > 30000 || proof.ids?.has(nativeId)
         || proof.observedAt <= (row.localEditAt || 0) || now - (row.localEditAt || 0) < 30000)) {
         this.missingSources.delete(row.sourceId); continue;
       }
       // Sequential tab reads must not cancel the first completed absence cycle
       // while the next cycle is still collecting the other open origins.
       if (tabs && proofs.some(proof => proof.observedAt < tabs.observedAt)) continue;
+      if (!proofs.some(proof => proof.ids)) continue;
       const stamp = Math.min(...proofs.map(proof => proof.observedAt));
       const pending = this.missingSources.get(row.sourceId);
       if (!pending || pending.revision !== row.revision) {
         this.missingSources.set(row.sourceId, { revision: row.revision, observedAt: stamp }); continue;
       }
-      if (stamp - pending.observedAt >= 1000) this.acceptSource(row.sourceId, null, { local: true, scope: authority });
+      if (stamp - pending.observedAt >= 1000) this.acceptSource(row.sourceId, null, { local: true, scope: authority ? origins[0] : undefined });
     }
     if (symbols.size) this.publishNeeded = true;
   }
@@ -304,6 +336,7 @@ class CandleLevelSync {
   latestLevelWarningId() { return this.warningHistory.at(-1)?.id || null; }
 
   refreshLevelWarnings() {
+    if (!this.enabled()) return;
     for (const row of this.records.values()) this.observeLevelDifference(row);
   }
 
@@ -353,20 +386,28 @@ class CandleLevelSync {
   acceptRemovalEvent(sourceId, record) {
     const row = this.sourceRecord(sourceId);
     const scope = require('./candle-source-event').removalScope(record);
-    if (!scope || !row || row.removed || row.mappingDisabled || row.sourceLayout !== scope
-      || sourceLayouts(this.getConfig())[row.sourceSymbol] !== scope) return false;
+    if (!scope || !row || row.removed || row.mappingDisabled) return false;
+    const authority = sourceLayouts(this.getConfig())[row.sourceSymbol];
+    if (!authority || !allowsLayout(authority, scope)) return false;
+    if (layoutIds(authority).length > 1) {
+      this.onNeedBars();
+      return true;
+    }
+    if (row.sourceLayout !== scope) return false;
     return this.acceptSource(row.sourceId, null, { local: true, scope });
   }
 
-  acceptSource(sourceId, source, { local = false, scope } = {}) {
+  acceptSource(sourceId, source, { local = false, scope, requestScope, background = false } = {}) {
+    const displayOnlySymbol = this.displayOnlyDrawings.get(sourceId);
+    if (displayOnlySymbol && displayOnlySymbol === String(source?.symbol || '').toUpperCase()) return true;
     if (!this.enabled() || !sourceId) return false;
     this.reconfigure();
     const old = this.records.get(sourceId);
     if (source && old?.expiresAt && old.expiresAt * 1000 <= this.clock()) return true;
     const symbol = String(source?.symbol || old?.sourceSymbol || '').toUpperCase();
     const authority = sourceLayouts(this.getConfig())[symbol];
-    if (authority && scope !== authority) {
-      if (local) this.onNeedBars();
+    if (!allowsLayout(authority, scope)) {
+      if (local) this.onNeedBars(allowsLayout(authority, requestScope) ? requestScope : undefined);
       return false;
     }
     // Outgoing line updates may carry properties without an anchor. They are
@@ -390,19 +431,23 @@ class CandleLevelSync {
     // Outgoing PUTs are ordered local edits. Their embedded server timestamp
     // describes the last saved copy and must not veto a subsequent drag.
     if (!local && old && version && old.sourceVersion
-      && (version < old.sourceVersion || (old.localEdit && version === old.sourceVersion))) return true;
+      && (version < old.sourceVersion || (version === old.sourceVersion && (old.localEdit
+        || (Array.isArray(authority) && old.sourceLayout !== scope && allowsLayout(authority, old.sourceLayout)))))) return true;
+    const hidden = source?.state?.state?.visible === false && !old?.rangeSide
+      && !String(source.state.state.text || '').startsWith('ISCC NY OR | ');
+    if (hidden && (!old || (old.removed && !old.hidden))) return true;
     let marker, reason;
     const config = !mapped && old?.sourceSymbol ? { mappings: [{ enabled: true, sourceSymbol: old.sourceSymbol, mt5Symbol: old.symbol }] } : this.getConfig();
-    try { marker = source && drawing(sourceId, source, config); } catch (error) { reason = error.message; }
+    try { marker = source && !hidden && drawing(sourceId, source, config); } catch (error) { reason = error.message; }
     if (marker?.expiresAt && marker.expiresAt * 1000 <= this.clock()) return true;
     const mappingDisabled = !!marker && !mapped && !!old?.sourceSymbol;
-    const sameCandle = marker && old && !old.removed && ['high', 'low'].includes(old.side)
+    const sameCandle = marker && old && (!old.removed || old.hidden) && ['high', 'low'].includes(old.side)
       && ['sourceSymbol', 'symbol', 'timeframe', 'time', 'sourcePrice', 'tool', 'expiresAt', 'rangeSide'].every(key => marker[key] === old[key]);
-    const signature = JSON.stringify(marker || { removed: !source, reason });
+    const signature = JSON.stringify(hidden ? { hidden: true } : marker || { removed: !source, reason });
     const wasAwaitingSource = this.awaitingSources.delete(sourceId);
     if (old?.signature === signature) {
-      if (authority && old.sourceLayout !== authority) {
-        old.sourceLayout = authority; this.dirty = true; this.publishNeeded = true;
+      if (!allowsLayout(authority, old.sourceLayout)) {
+        old.sourceLayout = scope; this.dirty = true; this.publishNeeded = true;
       }
       if(old.sourceRefreshPending) {
         delete old.sourceRefreshPending;delete old.sourceAnchorChanged;
@@ -412,6 +457,7 @@ class CandleLevelSync {
         old.sourceVersion = version; old.localEdit = local; this.dirty = true;
       }
       if (wasAwaitingSource) {
+        this.publishNeeded = true;
         this.observeLevelDifference(old);
         this.wakeFor(old);
       }
@@ -421,14 +467,16 @@ class CandleLevelSync {
     const row = { ...(old || {}), ...(marker || {}), sourceId,
       id: marker?.id || old?.id || createHash('sha256').update('tv-candle:' + sourceId).digest('hex').slice(0, 24),
       revision: (old?.revision || 0) + 1, sourceVersion: Math.max(version, old?.sourceVersion || 0), localEdit: local, signature,
-      ...(authority ? { sourceLayout: authority } : {}),
+      ...(authority ? { sourceLayout: scope } : {}),
       ...(local ? { localEditAt: this.clock() } : {}),
-      side: sameCandle ? old.side : null, endTime: sameCandle ? old.endTime : null,
+      side: hidden || sameCandle ? old.side : null, endTime: hidden || sameCandle ? old.endTime : null,
       windowed: true, price: null, removed: mappingDisabled || !source || (!marker && !reason), mappingDisabled,
       phase: reason ? 'error' : marker && (!sameCandle || !old.endTime) ? 'awaiting-tv' : 'queued', reason: reason || null,
       retire: !!old && !old.removed, nextAttemptAt: 0,
       selectionError: false, requestFailures: 0, requestRetryAt: 0, requestError: null };
     delete row.sourceRefreshPending;delete row.sourceAnchorChanged;
+    if (hidden) row.hidden = true;
+    else delete row.hidden;
     if (marker && (!sameCandle || !old.endTime)) this.identify(row);
     if (mappingDisabled) { row.phase = 'queued'; row.reason = null; }
     this.records.set(sourceId, row); this.dirty = true; this.publishNeeded = true;
@@ -500,20 +548,42 @@ class CandleLevelSync {
     for (const row of this.records.values()) {
       try { brokerName(row.symbol); } catch { continue; }
       levels[row.symbol] ||= [];
-      if (layouts[row.sourceSymbol] && row.sourceLayout !== layouts[row.sourceSymbol]) continue;
+      if (!allowsLayout(layouts[row.sourceSymbol], row.sourceLayout)) continue;
       if (!row.removed && !row.sourceAnchorChanged && (row.phase === 'ready' || row.restoredPrice) && Number.isFinite(row.price) && row.price > 0) levels[row.symbol].push(row.price);
     }
     return Object.fromEntries(Object.entries(levels).map(([symbol, prices]) => [symbol, [...new Set(prices)].sort((a, b) => a - b)]));
   }
 
-  publicationLevels() {
+  publicationLevels(current) {
     const levels = this.currentLevels();
-    // Preserve the existing LT group until every restored source for that
-    // instrument is observed or its absence is proven. Do not republish stale
-    // recovery prices while the user is viewing the other instrument.
+    // Reconcile individual lines against the live LT group. Never add a
+    // cached price solely because another source became ready after restart.
+    const pending = new Set();
     for (const sourceId of this.awaitingSources) {
       const row = this.records.get(sourceId);
-      if (row && !row.removed) delete levels[row.symbol];
+      if (row && !row.removed && row.symbol) pending.add(row.symbol);
+    }
+    for (const symbol of pending) {
+      delete levels[symbol];
+      if (!current?.groups) continue;
+      const existing = current.groups.find(group => group.source === OWNER && group.ticker === symbol);
+      const prices = new Set(existing?.levels || []);
+      const retain = new Set(), obsolete = new Set();
+      const layouts = sourceLayouts(this.getConfig());
+      for (const [id, origin] of this.ltOrigins) {
+        if (origin.symbol !== symbol) continue;
+        const row = this.records.get(id);
+        const unchanged = row?.symbol === symbol && !row.removed && !row.sourceAnchorChanged
+          && row.price === origin.price && (row.restoredPrice || row.phase === 'ready');
+        (this.awaitingSources.has(id) || unchanged ? retain : obsolete).add(origin.price);
+      }
+      for (const price of obsolete) if (!retain.has(price)) prices.delete(price);
+      for (const row of this.records.values()) {
+        if (row.symbol !== symbol || this.awaitingSources.has(row.sourceId) || row.removed
+          || row.sourceAnchorChanged || row.phase !== 'ready' || !allowsLayout(layouts[row.sourceSymbol], row.sourceLayout)) continue;
+        if (Number.isFinite(row.price) && row.price > 0) prices.add(row.price);
+      }
+      if (existing || prices.size) levels[symbol] = [...prices].sort((a,b)=>a-b);
     }
     return levels;
   }
@@ -523,10 +593,11 @@ class CandleLevelSync {
     this.publishNeeded = false;
     try {
       const startedAt=this.clock();
-      const published=await this.publish(this.publicationLevels(), () => this.publicationLevels());
+      const published=await this.publish(this.publicationLevels(), current => this.publicationLevels(current));
       this.trace(null,'lt-publication',{elapsedMs:Math.max(0,this.clock()-startedAt)});
       for(const row of this.records.values()) {
         if(row.phase!=='ready' || row.removed || !published?.[row.symbol]?.includes(row.price))continue;
+        this.ltOrigins.set(row.sourceId, {symbol:row.symbol, price:row.price});
         const signature=`${row.revision}:${row.price}`;
         if(this.publishedDiagnostics.get(row.id)===signature)continue;
         this.publishedDiagnostics.set(row.id,signature);
@@ -568,8 +639,11 @@ class CandleLevelSync {
         this.observeLevelDifference(row);
       } else if (['waiting-close', 'waiting-history'].includes(remote.status)) {
         // A read for another level can repeat this status before its own retry.
-        const earliest = row.phase === remote.status ? row.nextAttemptAt || 0 : this.clock() + SYNC_INTERVAL_MS;
-        const retryAt = Math.max(earliest, Number(remote.retryAt) || 0);
+        const now = this.clock(), hint = Number(remote.retryAt);
+        const serverRetry = Number.isFinite(hint) ? hint : 0;
+        const earliest = row.phase === remote.status && row.nextAttemptAt > now ? row.nextAttemptAt :
+          now + (remote.status === 'waiting-history' && serverRetry > now ? HISTORY_RETRY_GUARD_MS : SYNC_INTERVAL_MS);
+        const retryAt = Math.max(earliest, serverRetry);
         if (row.phase !== remote.status || row.nextAttemptAt !== retryAt) this.dirty = true;
         row.nextAttemptAt = retryAt;
         row.phase = remote.status;
@@ -583,7 +657,7 @@ class CandleLevelSync {
   requestAt(row, layouts) {
     if (!row.removed && this.awaitingSources.has(row.sourceId)
       && !(row.retire && (!row.side || !row.endTime || row.phase === 'error'))) return Infinity;
-    if (!row.removed && layouts[row.sourceSymbol] && row.sourceLayout !== layouts[row.sourceSymbol]) return Infinity;
+    if (!row.removed && !allowsLayout(layouts[row.sourceSymbol], row.sourceLayout)) return Infinity;
     const retryAt = row.requestRetryAt || 0;
     if (row.retire || row.phase === 'queued') return retryAt;
     if (row.phase === 'waiting-close' || row.phase === 'waiting-history') return Math.max(retryAt, row.nextAttemptAt || 0);
@@ -592,6 +666,16 @@ class CandleLevelSync {
 
   needsIndicatorRead() {
     return this.checkRestoredRemovals || [...this.records.values()].some(row => ['drawing', 'deleting'].includes(row.phase));
+  }
+
+  scheduleDrawingCheck() {
+    const now = this.clock();
+    // Briefly allow earlier reads for a new drawing or removal.
+    // Repeated revisions within this burst do not keep it alive.
+    if (!this.earlyIndicatorUntil || now >= this.earlyIndicatorUntil + SYNC_INTERVAL_MS)
+      this.earlyIndicatorUntil = now + EARLY_INDICATOR_WINDOW_MS;
+    if (now < this.earlyIndicatorUntil)
+      this.indicatorReadAt = Math.min(this.indicatorReadAt, now + EARLY_INDICATOR_INTERVAL_MS);
   }
 
   schedule(at) {
@@ -640,7 +724,7 @@ class CandleLevelSync {
       this.reconfigure();
       for (const row of this.records.values()) {
         if (!row.removed && row.expiresAt && row.expiresAt * 1000 <= this.clock()) {
-          this.acceptSource(row.sourceId, null, { local: true, scope: sourceLayouts(this.getConfig())[row.sourceSymbol] });
+          this.acceptSource(row.sourceId, null, { local: true, scope: layoutIds(sourceLayouts(this.getConfig())[row.sourceSymbol])[0] });
         }
       }
       await this.save(); await this.publishCurrent();
@@ -690,6 +774,7 @@ class CandleLevelSync {
           if (row !== this.records.get(row.sourceId) || row.revision !== revision || !this.enabled()) continue;
           if (!Array.isArray(reply?.candleLevels?.levels)) throw Error('Некорректный ответ свечных уровней MT5');
           row.retire = false; row.requestFailures = 0; row.requestRetryAt = 0; row.requestError = null;
+          const wasWaitingForIndicator = row.phase === 'drawing' || row.phase === 'deleting';
           if (remove) {
             if (row.removed) {
               row.phase = typeof reply.candleLevels.snapshotApplied === 'boolean' ? 'deleting' : 'removed';
@@ -697,7 +782,9 @@ class CandleLevelSync {
             }
           }
           else row.phase = 'drawing';
-          this.acceptReply(reply.candleLevels); this.dirty = true;
+          this.acceptReply(reply.candleLevels);
+          if (!wasWaitingForIndicator && (row.phase === 'drawing' || row.phase === 'deleting')) this.scheduleDrawingCheck();
+          this.dirty = true;
         } catch (error) {
           if (row !== this.records.get(row.sourceId) || row.revision !== revision) continue;
           row.requestError = String(error.message || error);
@@ -709,7 +796,8 @@ class CandleLevelSync {
       if (!this.enabled()) return;
       if (this.needsIndicatorRead() && (!this.started || this.clock() >= this.indicatorReadAt)) {
         const startedAt=this.clock();
-        this.indicatorReadAt = startedAt + SYNC_INTERVAL_MS;
+        const early = startedAt + EARLY_INDICATOR_INTERVAL_MS < this.earlyIndicatorUntil;
+        this.indicatorReadAt = startedAt + (early ? EARLY_INDICATOR_INTERVAL_MS : SYNC_INTERVAL_MS);
         const reply = await adapter.request('/candle-levels');
         this.trace(null,'indicator-read',{elapsedMs:Math.max(0,this.clock()-startedAt),snapshotApplied:reply?.candleLevels?.snapshotApplied===true});
         if (this.enabled()) this.acceptReply(reply.candleLevels);

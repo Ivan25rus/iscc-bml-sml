@@ -47,7 +47,7 @@ class ParentAccountMetadataTests(unittest.TestCase):
             entryId=fixture.payload['id'], symbol=fixture.payload['symbol'],
             expiresAt=time.time()*1000+3000))
         self.assertEqual(result['result']['status'], 'ok', result['result'])
-        self.assertEqual(calls[before:before+2], ['entry_management', 'execute'])
+        self.assertEqual(calls[before:before+2], ['entry_management', 'entry_close_batch'])
         self.assertNotIn('account', calls[before:])
         self.assertTrue(all(not native.positions for native in fixture.natives))
 

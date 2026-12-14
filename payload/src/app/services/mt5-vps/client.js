@@ -86,25 +86,35 @@ class MT5VPSAdapter extends ExecutionAdapter {
     throw Error('Инструмент не поддерживается приёмником MT5 VPS');
   }
   candleSymbol(symbol) { return require('../tvListener/candle-mappings').brokerName(symbol); }
-  async minuteBars(symbol) {
+  async minuteBars(symbol,basis='bid') {
+    if(basis!=='bid' && basis!=='ask')throw Error('Неизвестная сторона цены минутных баров MT5');
     const name=this.brokerSymbol(symbol),minute=Math.floor(Date.now()/60000);
+    const key=`${name}:${basis}`;
     this.minuteBarsCache ||= new Map();this.minuteBarsReads ||= new Map();
-    const cached=this.minuteBarsCache.get(name);
+    const cached=this.minuteBarsCache.get(key);
     if(cached?.minute===minute)return cached.value;
-    if(this.minuteBarsReads.has(name))return this.minuteBarsReads.get(name);
+    if(this.minuteBarsReads.has(key))return this.minuteBarsReads.get(key);
     const pending=(async()=>{
       if(!this.capabilities.includes('minute-chart-bars-v1'))return null;
-      const value=await this.request('/minute-bars?symbol='+encodeURIComponent(name)+'&limit=30',undefined,{readTimeoutMs:7500});
+      if(basis==='ask' && !this.capabilities.includes('minute-chart-ask-v1'))throw Error('M1 Ask требует обновления приёмника MT5');
+      const route='/minute-bars?symbol='+encodeURIComponent(name)+'&limit=30'+(basis==='ask'?'&basis=ask':'');
+      const value=await this.request(route,undefined,{readTimeoutMs:7500});
       if(String(value.account)!==String(this.config.account) || value.server!==this.config.server || value.symbol!==name
-        || value.timeframe!=='M1' || value.basis!=='bid' || !Array.isArray(value.bars) || value.bars.length>30
+        || value.timeframe!=='M1' || value.basis!==basis || !Array.isArray(value.bars) || value.bars.length>30
         || !Number.isFinite(value.capturedAt) || Math.abs(Date.now()-value.capturedAt)>60000
         || value.bars.some((row,index,rows)=>!Array.isArray(row) || row.length!==5 || !row.every(Number.isFinite)
           || row[0]<=0 || row[0]%60 || row[0]*1000>Date.now()+1000 || row.slice(1).some(x=>x<=0)
           || row[3]>Math.min(row[1],row[4]) || row[2]<Math.max(row[1],row[4]) || index && row[0]<=rows[index-1][0]))
         throw Error('Некорректные минутные бары MT5');
-      this.minuteBarsCache.set(name,{minute,value});return value;
-    })().finally(()=>this.minuteBarsReads.delete(name));
-    this.minuteBarsReads.set(name,pending);return pending;
+      if(basis==='ask'){
+        const lastMinute=value.bars.at(-1)?.[0]*1000;
+        if(!Number.isSafeInteger(value.lastTickAt) || !Number.isFinite(lastMinute) || value.lastTickAt<lastMinute
+          || value.lastTickAt>=lastMinute+60000 || value.lastTickAt>value.capturedAt+1000)
+          throw Error('Некорректное время минутных баров Ask');
+      }
+      this.minuteBarsCache.set(key,{minute,value});return value;
+    })().finally(()=>this.minuteBarsReads.delete(key));
+    this.minuteBarsReads.set(key,pending);return pending;
   }
   async validateCandleSymbols(symbols) {
     if (!Array.isArray(symbols) || symbols.length > 32) throw Error('Допускается до 32 инструментов переноса');
@@ -157,7 +167,18 @@ class MT5VPSAdapter extends ExecutionAdapter {
       quotes: new https.Agent({keepAlive:true, maxSockets:1, maxFreeSockets:0, ...tls})
     };
   }
-  request(route, payload, {execution = false, enrollment = false, readTimeoutMs} = {}) {
+  observeExecutionProbe(ms,route) {
+    if(!Number.isFinite(ms)||ms<0)return;
+    const level=ms>700?'critical':ms>=400?'degraded':ms>=250?'elevated':'normal';
+    const prev=this.executionLatency;
+    const streak=ms>=400 ? (prev?.streak||0)+1 : 0;
+    this.executionLatency={level,ms,route,streak,at:Date.now()};
+    if(prev?.level!==level || streak===2 || Date.now()-(this.executionLatencyLogged||0)>=60000){
+      this.executionLatencyLogged=Date.now();
+      this.recordQuoteStream('execution-latency',streak===2?'sustained':level,this.executionLatency);
+    }
+  }
+  request(route, payload, {execution = false, enrollment = false, readTimeoutMs, quoteProbe=false} = {}) {
     if(readTimeoutMs!==undefined && (payload || !Number.isInteger(readTimeoutMs) || readTimeoutMs<2500 || readTimeoutMs>15000
       || !['/health','/management','/diagnostics','/entry-events','/entry-plans','/entry-plan','/entry-plan-stop','/minute-bars'].includes(route.split('?')[0])))
       return Promise.reject(Error('Extended timeout is restricted to read-only requests'));
@@ -167,6 +188,18 @@ class MT5VPSAdapter extends ExecutionAdapter {
     try { url = connectionURL(cfg); } catch (error) { return Promise.reject(error); }
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return Promise.reject(Error('MT5 VPS требует HTTPS'));
     const [pathname, query = ''] = route.split('?');
+    const owner=this.readPoolOwner || this;
+    const local=cfg.connectAddress==='127.0.0.1' && url.port==='9443';
+    if(payload && owner.primaryResetting)return Promise.reject(Error('Восстанавливается подключение к VPS'));
+    if(quoteProbe) {
+      if(!local || !this.splitQuotes || route!=='/health' || payload || execution || cfg.routePrefix)
+        return Promise.reject(Error('Invalid quote transport probe'));
+      url.port='19446';
+    }
+    const auxiliary=local && owner.splitReads && !payload && !execution && !quoteProbe &&
+      Date.now()>=(owner.readFallbackUntil || 0) &&
+      ['/management','/minute-bars','/entry-events','/entry-plans','/diagnostics','/candle-levels','/chart-recorder','/orders'].includes(pathname);
+    if(auxiliary)url.port='19447';
     url.pathname = (cfg.routePrefix || '') + pathname;
     url.search = query;
     const tls = tlsOptions(cfg);
@@ -202,9 +235,11 @@ class MT5VPSAdapter extends ExecutionAdapter {
       agent=this.agents[pool];
     }
     const started = Date.now(), startedPerf = performance.now();
-    const timing = {startedAt:started};
+    const timing = {startedAt:started,port:url.port};
+    const compact=execution && body && !cfg.routePrefix && ['/entry-plan-close','/entry-plan-protection','/entry-parent-take'].includes(pathname);
+    const probe=local && execution && !body && !cfg.routePrefix && ['/health','/entry-readiness'].includes(pathname);
     const entryArm=execution && body && ['/entry-plan','/entry-plan-admit'].includes(pathname);
-    const transportProbe=execution && !body && pathname==='/entry-readiness';
+    const transportProbe=quoteProbe || execution && !body && pathname==='/entry-readiness';
     return new Promise((resolve, reject) => {
       let deadline,readTimer,request,readFinished=false,writeStarted=false;
       const traceRead=!body && ['/health','/management','/snapshot','/orders','/position-presence','/diagnostics','/minute-bars'].includes(pathname);
@@ -217,6 +252,10 @@ class MT5VPSAdapter extends ExecutionAdapter {
         firstByteMs:timing.firstByteMs});
       const finishRead=(ok,failure)=>{
         if(readFinished)return;readFinished=true;clearTimeout(deadline);clearTimeout(readTimer);
+        if(!body && !quoteProbe && local && (auxiliary || ['/health','/entry-readiness','/snapshot'].includes(pathname))) {
+          if(ok || ['deadline','ECONNREFUSED','ECONNRESET','EPIPE','ETIMEDOUT','response-aborted'].includes(failure))
+            owner.onTransportResult?.(auxiliary?'reads':'primary',ok);
+        }
         if(traceRead && (!ok || performance.now()-startedPerf>=750))this.recordQuoteStream('read-complete',ok ? 'slow-read' : 'failed-read',
           {...readDetail(),ok,...(!ok ? {failure} : {})});
       };
@@ -238,14 +277,15 @@ class MT5VPSAdapter extends ExecutionAdapter {
       };
       request = https.request(url, {
         method: body ? 'POST' : 'GET', ...tls, agent,
-        headers: { authorization: `Bearer ${cfg.token}`, ...(body ? { 'content-type': 'application/json', 'content-length': body.length } : {'accept-encoding':'gzip'}) }
+        headers: { authorization: `Bearer ${cfg.token}`, ...(body ? { 'content-type': 'application/json', 'content-length': body.length } : {'accept-encoding':'gzip'}),
+          ...(compact?{'accept-encoding':'gzip','x-iscc-reply':'compact-v1'}:{}),...(probe?{'x-iscc-timing':'1'}:{}) }
       }, response => {
         timing.firstByteMs=Number((performance.now()-startedPerf).toFixed(2));
         response.on('error',fail);
         response.on('aborted',()=>fail(Error('MT5 VPS: ответ соединения прерван'),'response-aborted'));
         response.on('close',()=>{if(!response.complete)fail(Error('MT5 VPS: ответ соединения прерван'),'response-aborted');});
         const encoding=(response.headers?.['content-encoding'] || 'identity').toLowerCase();
-        if(encoding!=='identity' && (body || encoding!=='gzip')){response.resume?.();fail(Error('Неподдерживаемое сжатие ответа MT5'));return;}
+        if(encoding!=='identity' && ((body && !compact) || encoding!=='gzip')){response.resume?.();fail(Error('Неподдерживаемое сжатие ответа MT5'));return;}
         // Full bounded entry journals can exceed 1 MiB. Only reads receive the
         // larger budget; command replies keep their existing 1 MiB limit.
         const maxReplyBytes=body ? 1024*1024 : MAX_REPLY_BYTES;
@@ -270,6 +310,37 @@ class MT5VPSAdapter extends ExecutionAdapter {
             }
             if(!transportProbe)this.lastStatus = { connected: true, message: `MT5 VPS · ${result.account} · ${Date.now()-started} мс${result.tradingEnabled === false ? ' · только чтение' : ''}`, at:Date.now() };
             timing.totalMs = Number((performance.now()-startedPerf).toFixed(2));
+            timing.replyBytes=size;
+            timing.receiveMs=Number((timing.bodyCompleteMs-timing.firstByteMs).toFixed(2));
+            timing.decodeMs=Number((timing.totalMs-timing.bodyCompleteMs).toFixed(2));
+            // Optional diagnostics must never turn a valid receipt into an uncertain result.
+            try {
+              if(compact){
+                timing.encoding=encoding;
+                const metrics=JSON.parse(response.headers?.['x-iscc-timing']||'null');
+                if(metrics && /^[a-f0-9]{32}$/.test(metrics.trace) && metrics.responseBytes===size){
+                  timing.vps=metrics;
+                  const processing=metrics.beforeSerializeMs+metrics.serializeMs+metrics.packMs;
+                  if(Number.isFinite(processing))timing.outsideHandlerMs=Number((timing.firstByteMs-processing).toFixed(2));
+                }
+              }
+              if(probe){
+                if(timing.reusedSocket)this.observeExecutionProbe(timing.totalMs,pathname);
+                const writes=JSON.parse(response.headers?.['x-iscc-writes']||'[]');
+                if(Array.isArray(writes))for(const [trace,ms] of writes.slice(-8)){
+                  if(!/^[a-f0-9]{32}$/.test(trace)||!Number.isFinite(ms)||ms<0)continue;
+                  this.seenWrites ||= [];
+                  if(this.seenWrites.includes(trace))continue;
+                  this.seenWrites=[...this.seenWrites.slice(-15),trace];
+                  this.recordQuoteStream('command-write','vps-write',{trace,responseWriteMs:ms});
+                }
+              }
+            } catch { /* Ignore malformed optional telemetry. */ }
+            if(body && execution) {
+              const serverMs=result.serverTiming?.closeCoordinator?.totalMs ?? result.result?.timings?.server?.closeCoordinator?.totalMs;
+              if(Number.isFinite(serverMs)) timing.beforeHeadersOutsideCoordinatorMs=Number((timing.firstByteMs-serverMs).toFixed(2));
+              this.recordQuoteStream('command-complete','execution-timing',{...timing,route:pathname,status:result.result?.status});
+            }
             Object.defineProperty(result,'transportTiming',{value:timing,enumerable:false});
             finishRead(true);
             resolve(result);
@@ -277,7 +348,8 @@ class MT5VPSAdapter extends ExecutionAdapter {
         };
         response.on('end', () => {
           if(readFinished)return;
-          if(encoding==='gzip')decodeReadGzip(Buffer.concat(chunks)).then(complete,fail);
+          timing.bodyCompleteMs=Number((performance.now()-startedPerf).toFixed(2));
+          if(encoding==='gzip')decodeReadGzip(Buffer.concat(chunks),maxReplyBytes).then(complete,fail);
           else complete(data);
         });
       });
@@ -303,6 +375,10 @@ class MT5VPSAdapter extends ExecutionAdapter {
       deadline = setTimeout(() => fail(Error('MT5 VPS: время ожидания истекло'),'deadline'),enrollmentWait ? 15000 : execution && body ? 5000 : readTimeoutMs ?? 2500);
       if(traceRead){readTimer=setTimeout(()=>this.recordQuoteStream('read-pending','slow-read',readDetail()),750);readTimer.unref?.();}
       request.on('error', fail);
+      if(body) {
+        owner.pendingWrites=(owner.pendingWrites || 0)+1;
+        request.once('close',()=>{owner.pendingWrites--;});
+      }
       if(!entryArm)writeRequest();
     });
   }
@@ -365,6 +441,8 @@ class MT5VPSAdapter extends ExecutionAdapter {
     if (this.closed || this.streamRequest || this.streamTimer || !cfg.enabled || !cfg.endpoint || !cfg.token || !cfg.caFile) return;
     let request, freshnessTimer, freshnessDue, backlogTimer, loopTimer, frameReader, reason='connection-closed', accepted=false, discarding=false;
     const backlogGrowing = require('./quoteContinuity').createQuoteBacklogDetector();
+    const earlyBacklog = require('./quoteContinuity').createQuoteBacklogDetector(2000);
+    let deliveryTimer,returnTimer;
     const fail=(code,error)=>{frameReader?.close();if (!request?.destroyed) {reason=code;request?.destroy(error);}};
     const checkFreshness=()=>{
       freshnessTimer=null;
@@ -380,6 +458,27 @@ class MT5VPSAdapter extends ExecutionAdapter {
       const url = connectionURL(cfg);
       if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return;
       url.pathname = '/quotes';
+      // Only the continuous GET changes port. Preserve the saved TLS identity,
+      // command pool and one-shot snapshot recovery on the primary forward.
+      const split = this.splitQuotes === true && !cfg.routePrefix &&
+        cfg.connectAddress === '127.0.0.1' && url.port === '9443';
+      const dedicated = split && !this.quoteFallback;
+      const checkDedicated=async()=>{
+        if(this.closed || request!==this.streamRequest || request.destroyed)return;
+        try {
+          await this.request('/health',undefined,{quoteProbe:true});
+          if(this.closed || request!==this.streamRequest || request.destroyed)return;
+          this.nextQuoteReturn=Date.now()+60000;
+          this.quoteFallback=false;
+          fail('dedicated-restored',Error('Dedicated quote tunnel ready'));
+        } catch {
+          if(this.closed || request!==this.streamRequest || request.destroyed)return;
+          this.onTransportResult?.('quotes',false);
+          returnTimer=setTimeout(checkDedicated,15000);returnTimer.unref?.();
+        }
+      };
+      if (dedicated) url.port = '19446';
+      this.streamDiagnostics.quoteRoute = dedicated ? 'dedicated' : split ? 'fallback' : 'primary';
       const tls = tlsOptions(cfg);
       const {quotes} = this.getAgents(tls);
       this.streamDiagnostics.attempts++;
@@ -401,6 +500,7 @@ class MT5VPSAdapter extends ExecutionAdapter {
                 this.eventBus.emit('quote:timing',timing);
                 if (timing.arrivalGapMs>=750 || timing.captureGapMs>=750) this.recordQuoteStream('frame-gap','capture-vs-arrival',timing);
                 const reconnect = backlogGrowing(timing);
+                const delayed = earlyBacklog(timing);
                 // Allow small bursts to drain. Growing delivery latency on
                 // consecutive gaps can leave newer quotes stuck in this socket.
                 watchFreshness();
@@ -412,6 +512,19 @@ class MT5VPSAdapter extends ExecutionAdapter {
                     fail('stale-backlog-growing',Error('Quote stream delivery delays are growing'));
                     return;
                   }
+                  // Allow a queued fresh frame to drain before replacing only
+                  // the quote socket. Share the existing 30s reconnect budget.
+                  if (delayed && !deliveryTimer && performance.now() >= (this.streamBacklogRetryAfter || 0)) {
+                    deliveryTimer=setTimeout(()=>{
+                      deliveryTimer=null;
+                      if (this.closed || request.destroyed || this.streamRequest!==request || !discarding
+                          || performance.now() < (this.streamBacklogRetryAfter || 0)) return;
+                      this.streamBacklogRetryAfter=performance.now()+30_000;
+                      this.recordQuoteStream('delayed','delivery-backlog',timing);
+                      fail('delivery-backlog',Error('Quote delivery backlog did not drain'));
+                    },250);
+                    deliveryTimer.unref?.();
+                  }
                   if (!backlogTimer) {
                     backlogTimer=setTimeout(()=>fail('stale-backlog-timeout',Error('Quote backlog did not recover')),15000);
                     backlogTimer.unref?.();
@@ -420,12 +533,21 @@ class MT5VPSAdapter extends ExecutionAdapter {
                   discarding=true;
                   return;
                 }
+                clearTimeout(deliveryTimer);deliveryTimer=null;
                 clearTimeout(backlogTimer);backlogTimer=null;
                 const now=Date.now(),previous=this.streamDiagnostics.lastFrameAt;
                 const gap=previous===null ? 0 : Math.max(0,now-previous);
                 this.streamDiagnostics.maxGapMs=Math.max(this.streamDiagnostics.maxGapMs,gap);
                 this.streamDiagnostics.lastFrameAt=now;
                 this.streamDiagnostics.frames++;
+                if(!accepted && dedicated){this.nextQuoteReturn=0;this.onTransportResult?.('quotes',true);}
+                if(!accepted && split && !dedicated) {
+                  returnTimer=setTimeout(checkDedicated,Math.max(10000,(this.nextQuoteReturn || 0)-Date.now()));returnTimer.unref?.();
+                }
+                if (split && now >= (this.nextQuoteSummary || 0)) {
+                  this.nextQuoteSummary = now + 30000;
+                  this.recordQuoteStream('summary','quote-route');
+                }
                 this.streamFailures=0;
                 this.streamSnapshotRetryUsed=false;
                 if (!accepted || discarding || gap>=1000) this.recordQuoteStream('receiving',discarding ? 'backlog-recovered' : !accepted ? 'first-frame' : 'gap-recovered',timing);
@@ -440,8 +562,10 @@ class MT5VPSAdapter extends ExecutionAdapter {
       watchFreshness();
       request.on('error',() => {if(reason==='connection-closed')reason='transport-error';});
       request.on('close',() => {
+        clearTimeout(returnTimer);
         frameReader?.close();
         clearTimeout(freshnessTimer);
+        clearTimeout(deliveryTimer);
         clearTimeout(backlogTimer);
         clearInterval(loopTimer);
         if (this.streamRequest !== request) return;
@@ -451,18 +575,25 @@ class MT5VPSAdapter extends ExecutionAdapter {
         this.unavailableQuotes?.clear();
         if (hadQuotes) this.eventBus.emit('quote:stale');
         if (!this.closed) {
+          // A failed initial dial may mean launchd is still starting. Use
+          // one primary attempt, then prefer dedicated on the next reconnect.
+          const stalled=['no-fresh-frames','stale-backlog-growing','stale-backlog-timeout','delivery-backlog'].includes(reason);
+          this.quoteFallback = dedicated && (!accepted || stalled);
+          if(this.quoteFallback)this.onTransportResult?.('quotes',false);
           this.streamDiagnostics.disconnects++;
           this.recordQuoteStream('disconnected',reason);
-          const retryMs=Math.min(5000,250*2**Math.min(this.streamFailures++,5));
+          const retryMs=reason==='dedicated-restored'?0:Math.min(5000,250*2**Math.min(this.streamFailures++,5));
           this.streamTimer = setTimeout(() => { this.streamTimer=null; this.ensureQuoteStream(); },retryMs);
           this.streamTimer.unref?.();
         }
       });
       request.end();
-    } catch { clearTimeout(freshnessTimer);clearTimeout(backlogTimer);clearInterval(loopTimer); request?.destroy(); }
+    } catch { clearTimeout(freshnessTimer);clearTimeout(deliveryTimer);clearTimeout(backlogTimer);clearInterval(loopTimer); request?.destroy(); }
   }
   close() {
     this.closed = true;
+    for(const timer of this.proofTimers?.values() || [])clearTimeout(timer);
+    this.proofTimers?.clear();
     clearTimeout(this.streamTimer);
     this.streamTimer = null;
     this.streamRequest?.destroy();
@@ -778,8 +909,42 @@ class MT5VPSAdapter extends ExecutionAdapter {
     if (!row) throw Error('Позиция или заявка уже отсутствует. Обнови список.');
     return row;
   }
+  scheduleControlProof(id,delays=[100,250,500,1000,2000]) {
+    const journal=this.commandJournal;
+    const record=journal?.lookup?.().byId.get(id);
+    if(this.closed || !record || !['entry-close','entry-partial-close','entry-protection'].includes(record.operation)
+      || record.result?.status!=='unknown' || record.revokedBy)return;
+    this.proofTimers ||= new Map();
+    if(this.proofTimers.has(id) || this.proofTimers.size>=12)return;
+    let attempt=0;
+    const pending=()=>!this.closed && record.result?.status==='unknown' && !record.revokedBy;
+    const next=()=>{
+      if(!pending() || attempt>=delays.length){this.proofTimers.delete(id);return;}
+      const timer=setTimeout(async()=>{
+        try {
+          if(!pending() || this.connectionRestarting || this.proofReading || this.inFlight.has(record.ticket))return;
+          this.proofReading=id;
+          await journal.reconcile(async key=>{
+            const reply=await this.request('/receipt?id='+encodeURIComponent(key));
+            if(!pending())return null;
+            return this.validateCommandReceipt(key,reply.result);
+          },{id});
+          if(record.result.status!=='unknown'){
+            this.managementSnapshot=null;this.managementStateView=null;
+            this.recordQuoteStream('receipt','confirmed',{operation:record.operation,status:record.result.status,attempt});
+          }
+        } catch { /* Missing evidence leaves the persisted intent unresolved. */ }
+        finally {
+          if(this.proofReading===id)this.proofReading=null;
+          next();
+        }
+      },delays[attempt++]);
+      timer.unref?.();this.proofTimers.set(id,timer);
+    };
+    next();
+  }
   validateCommandReceipt(id, result) {
-    const record=this.commandJournal?.records.find(row=>row.id===id);
+    const record=this.commandJournal?.lookup?.().byId.get(id) || this.commandJournal?.records.find(row=>row.id===id);
     if(record?.operation==='entry-take'){
       if(!result || result.id!==id || result.entryId!==record.payload.entryId || !['ok','rejected','unknown'].includes(result.status))return null;
       if(result.status==='ok' && (result.rule?.entryId!==record.payload.entryId || result.rule?.symbol!==record.payload.symbol
@@ -824,7 +989,7 @@ class MT5VPSAdapter extends ExecutionAdapter {
       if (!this.capabilities.includes(operation)) return {status:'rejected',provider:this.provider,reason:'Приёмник VPS требует обновления для управления позициями'};
       preparation.healthReadMs=Number((performance.now()-healthStarted).toFixed(2));
       const receiptStarted=performance.now();
-      if (this.commandJournal) await this.commandJournal.reconcile(async id => this.validateCommandReceipt(id,(await this.request(`/receipt?id=${encodeURIComponent(id)}`)).result));
+      if (this.commandJournal) await this.commandJournal.reconcile(async id => this.validateCommandReceipt(id,(await this.request(`/receipt?id=${encodeURIComponent(id)}`)).result),{ticket});
       preparation.receiptReadMs=Number((performance.now()-receiptStarted).toFixed(2));
       const request = {...payload,ticket,id:payload.id || randomUUID(),symbol:this.brokerSymbol(payload.symbol),expiresAt:Date.now()+2000};
       let journalStarted;
@@ -927,9 +1092,11 @@ class MT5VPSAdapter extends ExecutionAdapter {
       const plan=entryPlanMetadata(row);
       const independent=independentControls(plan,primary.capabilities);
       if(plan.id!==captured.id || plan.side!==captured.side || JSON.stringify(plan.accounts)!==JSON.stringify(captured.accounts))throw Error('Принадлежность позиции набору БМЛ/СМЛ изменилась. Обнови список.');
-      if(this.commandJournal)await this.commandJournal.reconcile(async id=>this.validateCommandReceipt(id,(await this.request(`/receipt?id=${encodeURIComponent(id)}`)).result),{ticket:scope});
+      const proofStarted=performance.now();
+      if(this.commandJournal)await this.commandJournal.reconcile(async id=>this.validateCommandReceipt(id,(await this.request(`/receipt?id=${encodeURIComponent(id)}`)).result),{ticket:scope,skipIndependentEntryControls:independent});
+      preparation.receiptReconciliationMs=Number((performance.now()-proofStarted).toFixed(3));
       if(this.commandJournal.records.some(command=>command.ticket===scope && command.result?.status==='unknown'
-        && !(independent && command.payload?.independentAccountControls===true)))return {status:'unknown',provider:this.provider,reason:'Есть неподтверждённая команда для всего набора БМЛ/СМЛ. Повтор заблокирован.'};
+        && !(independent && isIndependentEntryControl(command))))return {status:'unknown',provider:this.provider,reason:'Есть неподтверждённая команда для всего набора БМЛ/СМЛ. Повтор заблокирован.'};
       const blocked=(fast ? exactEntryProtectionBlock : entryProtectionBlock)({row,account:selected,linked:target.singleAccount!==true,capabilities:fast?this.capabilities:view.capabilities,
         commands:this.commandJournal?.records || [],accountStates:state.accountStates || {[selected]:view}});
       if(blocked)throw Error(blocked);
@@ -973,6 +1140,7 @@ class MT5VPSAdapter extends ExecutionAdapter {
       submitted=true;
       const result=this.commandJournal ? await this.commandJournal.run('entry-protection',{...request,ticket:scope,...(independent ? {independentAccountControls:true} : {})},send)
         : await send();
+      if(result.status==='unknown')this.scheduleControlProof(request.id);
       this.managementSnapshot=null;this.managementStateView=null;
       if(result.entry)require('./entryLifecycle').rememberEntry(this,result.entry);
       return {id:request.id,entryId:plan.id,...result,provider:this.provider};
@@ -1068,6 +1236,7 @@ class MT5VPSAdapter extends ExecutionAdapter {
         return {...value,...(entry ? {entry} : {}),timings:{...value.timings,server:response.serverTiming || value.timings?.server,transport:response.transportTiming,
           macBeforeSendMs,macClickToResultMs:Math.max(0,Date.now()-clickAt),macPreparation:{...preparation}}};
       });
+      if(result.status==='unknown')this.scheduleControlProof(request.id);
       this.managementSnapshot=null;this.managementStateView=null;
       if(result.entry)require('./entryLifecycle').rememberEntry(this,result.entry);
       return {...result,provider:this.provider};

@@ -352,7 +352,8 @@ class PercentageHybridTests(unittest.TestCase):
 
                 broker.entry_limit_state = read_during_fill
                 if persistent:
-                    with self.assertRaisesRegex(ValueError, 'exceeds its reservation'):
+                    from chunk_entry import LimitSnapshotRace
+                    with self.assertRaisesRegex(LimitSnapshotRace, 'consistent broker fill'):
                         self.engine._hybrid_limit(payload, state, child)
                     self.assertEqual(state['accounts'][account]['filledVolume'], .3)
                 else:

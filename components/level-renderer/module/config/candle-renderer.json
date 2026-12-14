@@ -1,5 +1,6 @@
 {
   "enabled": false,
+  "recoveryLayout": "",
   "warnOnLevelDifference": false,
   "publishToLT": true,
   "adapterMode": "iscc",

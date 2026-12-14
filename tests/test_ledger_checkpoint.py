@@ -107,8 +107,11 @@ class LedgerCheckpointTests(unittest.TestCase):
         try:
             self.assertTrue(entered.wait(1))
             with self.bridge.lock:
-                result = self.bridge.place(self.fixture.order)['result']
-            self.assertEqual(result['status'], 'ok')
+                response = self.bridge.place(self.fixture.order)
+            self.assertEqual(response['result']['status'], 'ok')
+            timing = response['serverTiming']
+            self.assertGreater(timing['ledgerCheckpointOverlapMs'],0)
+            self.assertGreaterEqual(timing['ledgerCommitWaitMs'],0)
             self.assertEqual(len(self.fixture.mt5.sent), 1)
             self.assertEqual(connection.statement, 'PRAGMA wal_checkpoint(PASSIVE)')
             self.assertTrue(thread.is_alive())

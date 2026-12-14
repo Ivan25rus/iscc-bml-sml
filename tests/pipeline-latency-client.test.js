@@ -3,7 +3,7 @@ const {EventEmitter}=require('node:events');
 const {MT5VPSAdapter}=require('../payload/src/app/services/mt5-vps/client');
 test('Entry event waits own a bounded socket pool and leave state and execution channels free',async t=>{
   const https=require('https'),calls=[];
-  const adapter=new MT5VPSAdapter({enabled:true,endpoint:'https://127.0.0.1:19443',token:'fixture',caFile:__filename,account:900000002,server:'broker'});
+  const adapter=new MT5VPSAdapter({enabled:true,endpoint:'https://127.0.0.1:19443',token:'validation-only',caFile:__filename,account:900000002,server:'broker'});
   t.after(()=>adapter.close());
   t.mock.method(https,'request',(url,options)=>{
     calls.push({route:url.pathname,options});const request=new EventEmitter();
@@ -20,7 +20,7 @@ test('Entry event waits own a bounded socket pool and leave state and execution 
 });
 test('Linked account reads share the primary pool but priority requests keep independent sockets',async t=>{
   const https=require('https'),calls=[];
-  const primary=new MT5VPSAdapter({enabled:true,endpoint:'https://127.0.0.1:19443',token:'fixture',caFile:__filename,account:900000002,server:'broker'});
+  const primary=new MT5VPSAdapter({enabled:true,endpoint:'https://127.0.0.1:19443',token:'validation-only',caFile:__filename,account:900000002,server:'broker'});
   const first=primary.createLinkedAdapter('900000003'),second=primary.createLinkedAdapter('900000004');
   t.after(()=>{first.close();second.close();primary.close();});
   t.mock.method(https,'request',(url,options)=>{

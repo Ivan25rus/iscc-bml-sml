@@ -35,4 +35,17 @@ function retainControlEntry(current,next) {
       || ['entry-close','entry-partial-close'].includes(proof.operation) && next.closurePending===proof.id)
     && Number.isFinite(current.updatedAt) && Number.isFinite(next.updatedAt) && next.updatedAt<=current.updatedAt;
 }
-module.exports={EXACT_CLOSE_CAPABILITY,EXACT_PROTECTION_CAPABILITY,PARENT_PARTIAL_CAPABILITY,accountIds,controlEntry,retainControlEntry};
+function entryClosePrices(result) {
+  const prices={};
+  for(const [account,outcome] of Object.entries(result?.accountResults || {})) {
+    if(outcome.status!=='ok' || !Array.isArray(outcome.positions))continue;
+    const fills=outcome.positions.filter(row=>row.operation==='close' && row.status==='ok');
+    if(!fills.length || fills.some(row=>!Number.isFinite(row.fillPrice) || row.fillPrice<=0
+      || !Number.isFinite(row.filledVolume) || row.filledVolume<=0))continue;
+    const volume=fills.reduce((total,row)=>total+row.filledVolume,0);
+    const average=fills.reduce((total,row)=>total+row.filledVolume*row.fillPrice,0)/volume;
+    if(Number.isFinite(average))prices[account]=average.toLocaleString('ru-RU',{maximumFractionDigits:8,useGrouping:false});
+  }
+  return prices;
+}
+module.exports={EXACT_CLOSE_CAPABILITY,EXACT_PROTECTION_CAPABILITY,PARENT_PARTIAL_CAPABILITY,accountIds,controlEntry,retainControlEntry,entryClosePrices};

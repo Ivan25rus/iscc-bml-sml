@@ -168,16 +168,16 @@ class BridgeTests(unittest.TestCase):
         return linked,mt5
 
     def test_scaled_three_account_open_uses_cached_specs_and_preserves_entry_protection_and_receipts(self):
-        second,secondary=self.linked_bridge(); third,third_mt5=self.linked_bridge(152657)
+        second,secondary=self.linked_bridge(); third,third_mt5=self.linked_bridge(800000017)
         self.mt5.result.order=71
-        for account,bridge in (('900000001',second),('152657',third)):
+        for account,bridge in (('900000001',second),('800000017',third)):
             self.bridge.linked[account].volume_specs=bridge.lot_specs()
             call=self.bridge.linked[account].call
             def cached(method,*args,_call=call):
                 self.assertIn(method,('check_opening','execute'))
                 return _call(method,*args)
             self.bridge.linked[account].call=cached
-        copies=[dict(account='900000001',multiplier=.7),dict(account='152657',multiplier=1.5)]
+        copies=[dict(account='900000001',multiplier=.7),dict(account='800000017',multiplier=1.5)]
         payload=dict(self.order,mirrorAccounts=copies)
         result=self.bridge.group_execute('place',payload)['result']
         self.assertEqual(result['status'],'ok'); self.assertEqual(len(result['accountResults']),3)
@@ -189,9 +189,9 @@ class BridgeTests(unittest.TestCase):
 
 
     def test_percent_price_close_uses_each_actual_volume_survives_restart_and_fires_once(self):
-        second,secondary=self.linked_bridge(); third,third_mt5=self.linked_bridge(152657)
+        second,secondary=self.linked_bridge(); third,third_mt5=self.linked_bridge(800000017)
         self.mt5.result.order=71
-        copies=[dict(account='900000001',multiplier=.7),dict(account='152657',multiplier=1.5)]
+        copies=[dict(account='900000001',multiplier=.7),dict(account='800000017',multiplier=1.5)]
         self.bridge.group_execute('place',dict(self.order,mirrorAccounts=copies))
         secondary.positions[0].volume=.2; third_mt5.positions[0].volume=.6
         self.assertEqual(self.bridge.management()['alerts'],[])

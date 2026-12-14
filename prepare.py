@@ -65,7 +65,9 @@ ROOTS = {
                'levelOrder/manualEntry.js','levelOrder/provider.js','levelTrack/level-index.js',
                'mt5-vps/entryCloseControl.js','mt5-vps/entryControlState.js',
                'mt5-vps/entryMilestones.js','mt5-vps/entryStatus.js','mt5-vps/closedEntryCards.js',
-               'mt5-vps/runtimeActivity.js','tradeRules/index.js'],
+               'mt5-vps/runtimeActivity.js','tradeRules/index.js','mt5-vps/levelSync.js',
+               'mt5-vps/mobileEntryProfile.js','mt5-vps/approachPreparation.js','levelAlerts/ipc.js','levelAlerts/ui.js',
+               'mt5-vps/quotePauseProbe.js','mt5-vps/managementTransferProbe.js'],
     'management':['mt5-vps/management.js'],
     'accounts':['mt5-vps/tradeSettings.js','mt5-vps/accountEnrollment.js'],
     'time-exit':['mt5-vps/tradeSettings.js']}
@@ -77,7 +79,7 @@ def frontend_files(root,manifest,plan):
         return set()
     prefix='payload/src/app/services/'
     pending=[prefix+name for key in plan['features'] for name in ROOTS.get(key,[])]
-    pending += [prefix+'mt5-vps/client.js',prefix+'mt5-vps/buildInfo.js']
+    pending += [prefix+'mt5-vps/client.js',prefix+'mt5-vps/buildInfo.js',prefix+'mt5-vps/tunnelRecovery.js']
     chosen=set()
     while pending:
         name=pending.pop()

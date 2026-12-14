@@ -1,0 +1,21 @@
+  const { buildProfile, readCardDrafts } = require('../mt5-vps/mobileEntryProfile');
+  const levelSync = require('../mt5-vps/levelSync').createLevelSync({
+    levelTrack: service,
+    getAdapter: () => servicesApi.mt5VPS?.getAdapter(),
+    getMobileProfile: mt5 => buildProfile(mt5, settings.readConfig('level-order').config, settings.readConfig('trade-rules').config,
+      readCardDrafts(app.getPath('userData')), ticker => servicesApi.orderCalculator?.defaultRiskUsd({ symbol: ticker, instrumentType: 'FX' })),
+    isBusy: () => Boolean(servicesApi.execution?.isTradingBusy?.())
+  });
+  servicesApi.ltLevelSync = levelSync;
+  const invalidate = () => levelSync.invalidateMobileProfile();
+  const watchedSettings = ['level-order','trade-rules','order-calculator'].map(name => settings.onApply(name, invalidate));
+  const mainPage = pathToFileURL(path.resolve(__dirname, '../../index.html')).href;
+  const draftsSaved = event => {
+    if (event.senderFrame === event.sender.mainFrame && event.senderFrame?.url === mainPage) invalidate();
+  };
+  ipcMain.on('mt5-vps:card-drafts-saved', draftsSaved);
+  app?.once?.('will-quit', () => {
+    levelSync.stop();
+    for (const stop of watchedSettings) stop();
+    ipcMain.removeListener('mt5-vps:card-drafts-saved', draftsSaved);
+  });

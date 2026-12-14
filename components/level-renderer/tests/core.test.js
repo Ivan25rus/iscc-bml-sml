@@ -86,6 +86,22 @@ test('an invalid original anchor remains an error after restart', () => {
   assert.equal(restored.sync.status().errors, 1);
 });
 
+test('display-only drawings stay out of history requests after restart and chart refresh', () => {
+  const symbol = 'SPREADEX:SPX';
+  const reference = { ...shape(7385, '60', symbol), serverUpdateTime: 100 };
+  const tradingLevel = { ...shape(7613.98, '60', symbol), serverUpdateTime: 100 };
+  const previous = fixture();
+  previous.sync.acceptSource('gex', reference);
+  const { sync } = fixture({ initial: previous.sync.serialize(), displayOnlyDrawings: new Map([['gex', symbol]]) });
+
+  assert.deepEqual(sync.requiredBars(), []);
+  assert.equal(sync.acceptSource('gex', reference), true);
+  assert.equal(sync.records.has('gex'), false);
+  sync.acceptSnapshot({ sources: [['gex', reference], ['trade', tradingLevel]], series: [] });
+  assert.deepEqual(sync.requiredBars(), [{ symbol, interval: 'H1', time: TIME }]);
+  assert.deepEqual(sync.serialize().records.map(row => row.sourceId), ['trade']);
+});
+
 test('confirmed removals do not queue hundreds of deletes ahead of a new level after restart', async () => {
   const records=Array.from({length:515},(_,index)=>({
     id:index.toString(16).padStart(24,'0'),sourceId:'old-'+index,revision:2,
@@ -190,6 +206,35 @@ test('only acknowledged MT5 price is published, never the source TV price', asyn
   assert.equal(f.sync.status().ready, 1);
 });
 
+test('a saved hide withdraws the owned level and showing the line restores it without loading the candle again', async () => {
+  const f = fixture();
+  f.bars();
+  const source = { ...shape(), serverUpdateTime: 100 };
+  const hidden = { ...source, serverUpdateTime: 101,
+    state: { ...source.state, state: { ...source.state.state, visible: false } } };
+  assert.equal(f.sync.acceptSource('hidden-reference', hidden), true);
+  assert.equal(f.sync.records.has('hidden-reference'), false);
+  f.sync.acceptSource('one', source);
+  await f.sync.tick();
+  const ready = f.sync.records.get('one');
+  f.sync.acceptSource('one', hidden);
+  f.sync.acceptSource('one', source); // stale visible snapshot from the other tab
+  await f.sync.tick();
+  const gone = f.sync.records.get('one');
+  assert.equal(gone.removed, true);
+  assert.equal(gone.hidden, true);
+  assert.equal(gone.side, ready.side);
+  assert.deepEqual(f.calls.filter(row => row.payload?.action === 'delete').map(row => row.payload.id), [ready.id]);
+  assert.deepEqual(f.published.at(-1), { USTEC: [] });
+
+  const restored = fixture({ initial: f.sync.serialize() });
+  restored.sync.acceptSource('one', { ...source, serverUpdateTime: 102 });
+  await restored.sync.tick();
+  assert.equal(restored.sync.records.get('one').id, ready.id);
+  assert.deepEqual(restored.sync.requiredBars(), []);
+  assert.deepEqual(restored.published.at(-1), { USTEC: [30380.25] });
+});
+
 test('a matched manual level warns strictly beyond two standard spreads in either direction', () => {
   for (const [sourceSymbol, symbol, referencePrice, threshold] of [
     ['CAPITALCOM:NAS100', 'USTEC', 27000, 3], ['SPREADEX:SPX', 'SPX500', 6900, 1.3]
@@ -212,6 +257,36 @@ test('a matched manual level warns strictly beyond two standard spreads in eithe
         else assert.deepEqual(warnings, [{ id: warnings[0]?.id, symbol, referencePrice, mappedPrice, threshold }]);
         assert.deepEqual(f.sync.currentLevels(), { [symbol]: [mappedPrice] });
         assert.deepEqual(f.calls, [], 'The warning itself does not read from MT5');
+      }
+    }
+  }
+});
+
+test('gold and newly configured instruments share the confirmed-level warning rule', () => {
+  const gold = { enabled: true, sourceSymbol: 'OANDA:XAUUSD', mt5Symbol: 'XAUUSD', standardSpread: 0.16 };
+  const forex = { enabled: true, sourceSymbol: 'OANDA:USDCHF', mt5Symbol: 'USDCHF', standardSpread: 0.00012 };
+  const config = { mappings: [gold, forex] };
+  for (const [pair, referencePrice, threshold, gap, interval] of [
+    [gold, 3589.965, 0.32, 0.105, '60'],
+    [forex, 0.81, 0.00024, 0.00001, '1']
+  ]) {
+    const { sourceSymbol, mt5Symbol } = pair;
+    for (const extra of [0, gap]) {
+      const f = fixture({ getConfig: () => ({ ...config, warnOnLevelDifference: true }) });
+      f.sync.acceptBars({ event: 'candle_bars', symbol: sourceSymbol, interval,
+        bars: [[TIME, referencePrice, referencePrice * 0.999]], windows: [[TIME, TIME + 60 * Number(interval)]] });
+      f.sync.acceptSource('manual', shape(referencePrice, interval, sourceSymbol));
+      const row = f.sync.records.get('manual');
+      row.brokerSymbol = mt5Symbol;
+      const mappedPrice = referencePrice + threshold + extra;
+      f.sync.acceptReply({ levels: [{ ...row, status: 'ready', price: mappedPrice }] });
+      assert.deepEqual(f.sync.currentLevels(), { [mt5Symbol]: [mappedPrice] });
+      const [warning] = f.sync.levelWarnings();
+      if (extra === 0) {
+        assert.equal(warning, undefined);
+      } else {
+        assert.deepEqual(warning, { id: warning?.id, symbol: mt5Symbol, referencePrice, mappedPrice, threshold });
+        assert.equal(fixture({ initial: f.sync.serialize() }).sync.levelWarningHistory()[0].id, warning.id);
       }
     }
   }
@@ -427,6 +502,50 @@ test('history retries honor server backoff without spamming the terminal', async
   await f.sync.tick(); assert.equal(f.calls.length,1);
   f.advance(11000); await f.sync.tick(); assert.equal(f.calls.length,2);
   assert.deepEqual(f.published.at(-1),{USTEC:[]});
+});
+
+
+test('History retry uses the server clock instead of adding a full interval after arrival', async () => {
+  const f = fixture(); f.bars(); f.sync.acceptSource('one', shape());
+  const retryAt = f.sync.clock() + 1000;
+  f.adapter.request = async (_route, payload) => {
+    f.calls.push({payload});
+    if (f.calls.length === 1) f.advance(300);
+    return {candleLevels:{levels:[{...payload,status:'waiting-history',retryAt}]}};
+  };
+  await f.sync.tick();
+  f.advance(699); await f.sync.tick(); assert.equal(f.calls.length,1);
+  f.advance(1); await f.sync.tick(); assert.equal(f.calls.length,2);
+  assert.equal(f.sync.status().ready,0);
+});
+
+test('A new drawing gets an early check without accepting a mismatched acknowledgement', async () => {
+  const f = fixture({rendering:false, setTimer:callback=>({callback}), clearTimer() {}});
+  const request=f.adapter.request;
+  let proofAvailable = false, accepted = false;
+  f.adapter.request = async (route,payload) => {
+    const reply = await request(route,payload);
+    if (payload || !proofAvailable) return reply;
+    const row = reply.candleLevels.levels[0];
+    return {candleLevels:{levels:[{...row,status:'ready',revision:accepted ? row.revision : row.revision-1}]}};
+  };
+  const next = async () => {
+    f.advance(f.sync.timerAt-f.sync.clock());
+    await f.sync.timer.callback();
+  };
+  f.sync.start(); f.bars(); f.sync.acceptSource('one',shape());
+  const start = f.sync.clock();
+  await next();
+  assert.equal(f.sync.timerAt-start,500);
+  proofAvailable = true; await next();
+  assert.equal(f.sync.status().ready,0);
+  assert.equal(f.sync.timerAt-start,1000);
+  await next();
+  assert.equal(f.sync.status().ready,0);
+  assert.equal(f.sync.timerAt-start,2000,'the shorter polling burst does not repeat indefinitely');
+  accepted = true; await next();
+  assert.equal(f.sync.status().ready,1);
+  assert.deepEqual(f.published.at(-1),{USTEC:[30380.25]});
 });
 
 test('an unavailable or older receiver is retried with bounded backoff', async () => {

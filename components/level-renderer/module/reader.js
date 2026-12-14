@@ -1,5 +1,8 @@
 'use strict';
-const { snapshotCandlePage, candleWindowReader, readCandleHistory } = require('./page');
+const { snapshotCandlePage, candleWindowReader, readCandleHistory, readHistoryFromBackground, mergeLayoutInventories } = require('./page');
+const { layoutIds } = require('./candle-mappings');
+const { installMainHistoryRecovery } = require('./main-history-recovery');
+const { installMainDrawingReads } = require('./main-drawing-reads');
 const { createHash } = require('crypto');
 
 function localDebugger(value) {
@@ -56,7 +59,7 @@ async function targets(signal) {
   return charts;
 }
 function startReader({ enabled, acceptSnapshot, acceptInventory = () => {}, acceptOpenCharts = () => {},
-  sourceLayouts = () => ({}), sources, anchors, onError = () => {}, getTargets = targets, run = evaluate,
+  recoveryLayout = () => '', sourceLayouts = () => ({}), sources, anchors, onError = () => {}, getTargets = targets, run = evaluate,
   intervalMs = 10000, clock = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
   let closed = false, running = false, timer, controller, refreshPending = false, historyCursor = 0;
   let fullReadAt = 0, pinnedCharts = [];
@@ -94,7 +97,10 @@ function startReader({ enabled, acceptSnapshot, acceptInventory = () => {}, acce
       if (here.protocol !== 'https:' || !['tradingview.com','www.tradingview.com','ru.tradingview.com'].includes(here.hostname)
         || !here.pathname.startsWith('/chart/') || here.pathname.split('/')[2] !== ${JSON.stringify(options.scope)})
         return { moved: true };` : '';
-    const read = `return runtime.collect(runtime.calendar, ${JSON.stringify(options)});`;
+    const recovery = full && options.scope && options.scope === recoveryLayout()
+      ? `try { (${installMainDrawingReads})(window, ${JSON.stringify(options.scope)});
+        (${installMainHistoryRecovery})(window, ${JSON.stringify(options.scope)}); } catch {}` : '';
+    const read = `${recovery} return runtime.collect(runtime.calendar, ${JSON.stringify(options)});`;
     const args = { signal: controller.signal, ...(!full ? { timeoutMs: 1000 } : {}) };
     if (installed.has(target.id)) {
       const result = await run(target.webSocketDebuggerUrl, `(() => {
@@ -119,7 +125,7 @@ function startReader({ enabled, acceptSnapshot, acceptInventory = () => {}, acce
     running = true; refreshPending = false; controller = new AbortController();
     try {
       if (!active()) { reset(); return; }
-      const layouts = sourceLayouts(), pinned = new Set(Object.values(layouts));
+      const layouts = sourceLayouts(), pinned = new Set(Object.values(layouts).flatMap(layoutIds));
       let charts = pinnedCharts.filter(target => pinned.has(layoutOf(target)));
       if (full) {
         const discoveredAt = clock(), allCharts = await getTargets(controller.signal);
@@ -131,12 +137,19 @@ function startReader({ enabled, acceptSnapshot, acceptInventory = () => {}, acce
         pinnedCharts = [...new Map(charts.filter(target => pinned.has(layoutOf(target)))
           .map(target => [layoutOf(target), target])).values()];
       }
+      const started = clock(), observations = new Map(), groups = new Map();
+      if (full) for (const target of charts) {
+        const scope = layoutOf(target);
+        if (!groups.has(scope)) groups.set(scope, []);
+        groups.get(scope).push(target);
+      }
       for (const target of charts) {
         if (!active()) break;
         try {
           const scope = layoutOf(target), readStartedAt = clock();
-          const selected = sources().filter(symbol => full || layouts[symbol] === scope);
-          const required = anchors().filter(anchor => full || layouts[anchor.symbol] === scope);
+          const shared = groups.get(scope)?.length > 1;
+          const selected = sources().filter(symbol => full || layoutIds(layouts[symbol]).includes(scope));
+          const required = anchors().filter(anchor => full || layoutIds(layouts[anchor.symbol]).includes(scope));
           const result = await collect(target, { selective: true, scope, sources: selected, sourceLayouts: layouts,
             anchors: required, ack: (full ? seen : fastSeen).get(target.id),
             ...(!full ? { sourceOnly: true } : {}) }, full);
@@ -147,7 +160,7 @@ function startReader({ enabled, acceptSnapshot, acceptInventory = () => {}, acce
           if (!full) {
             const currentLayouts = sourceLayouts();
             if (hasSnapshot && result.inventory?.scope === scope && result.token
-              && selected.length && selected.every(symbol => currentLayouts[symbol] === scope)) {
+              && selected.length && selected.every(symbol => layoutIds(currentLayouts[symbol]).includes(scope))) {
               // Deletion needs a full inventory and a fresh topology proof.
               await acceptSnapshot({ sources: result.sources, series: result.series, inventory: { scope }, sourceOnly: true });
               fastSeen.set(target.id, result.token);
@@ -156,15 +169,17 @@ function startReader({ enabled, acceptSnapshot, acceptInventory = () => {}, acce
           }
           if (result.unchanged && result.token === seen.get(target.id)) {
             const inventory = inventories.get(target.id);
-            if (inventory) await acceptInventory(inventory, readStartedAt);
+            if (shared) observations.set(target, inventory);
+            else if (inventory) await acceptInventory(inventory, readStartedAt);
             continue;
           }
           if (!result.token && hasSnapshot && !result.sources.length && !result.series.length) {
-            await acceptInventory({ scope, complete: false, symbols: [] }, readStartedAt);
+            if (!shared) await acceptInventory({ scope, complete: false, symbols: [] }, readStartedAt);
             seen.delete(target.id); inventories.delete(target.id); continue;
           }
           if (hasSnapshot) {
-            await acceptSnapshot({ ...result, readStartedAt });
+            await acceptSnapshot({ ...result, readStartedAt: shared ? undefined : readStartedAt });
+            if (shared) observations.set(target, result.inventory);
             if (result.inventory) inventories.set(target.id, result.inventory); else inventories.delete(target.id);
             seen.set(target.id, result.token);
           }
@@ -173,11 +188,15 @@ function startReader({ enabled, acceptSnapshot, acceptInventory = () => {}, acce
           if (active()) onError(error);
         }
       }
+      for (const [scope, tabs] of groups) {
+        if (active() && scope && tabs.length > 1)
+          await acceptInventory(mergeLayoutInventories(scope, tabs.map(tab => observations.get(tab))), started);
+      }
       const required = anchors();
       if (full && active() && charts.length && required.length) {
         const anchor = required[(historyCursor++) % required.length];
-        const series = await run(charts[0].webSocketDebuggerUrl,
-          `(${readCandleHistory.toString()})(${JSON.stringify(anchor)},(${calendar}))`, { signal: controller.signal });
+        const history = `(anchor) => (${readCandleHistory.toString()})(anchor, (${calendar}))`;
+        const series = await readHistoryFromBackground(charts, pinned, layoutOf, run, anchor, history, controller.signal);
         if (active() && series) await acceptSnapshot({ sources: [], series: [series] });
       }
       if (full) {

@@ -21,11 +21,11 @@ class PublicScopeTests(unittest.TestCase):
     def test_excluded_features_and_private_file_types_are_not_distributed(self):
         manifest = json.loads((ROOT/'manifest.json').read_text())
         for name in manifest['files']:
-            self.assertFalse(set(Path(name).parts) & {'mobile', 'backups', 'local', '.git', 'personalEntryProgress', 'levelAlerts'})
+            self.assertFalse(set(Path(name).parts) & {'mobile', 'backups', 'local', '.git', 'personalEntryProgress'})
             self.assertNotIn(Path(name).suffix, {'.pem', '.key', '.crt', '.sqlite3', '.log', '.pfx', '.p12'})
         source = (ROOT/'payload/vps/mt5_bridge.py').read_text()
-        self.assertNotIn('import mobile_panel', source)
-        self.assertNotIn('from lt_level_sync import', source)
+        self.assertNotIn('payload/vps/mobile_panel.py', manifest['files'])
+        self.assertIn('from lt_level_sync import', source)
         ast.parse(source)
 
     def test_personal_observer_cannot_start_threads_or_persist_statistics(self):

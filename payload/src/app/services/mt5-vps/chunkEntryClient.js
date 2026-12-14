@@ -134,10 +134,12 @@ function buildEntryRequest(adapter,plan,{requestId=randomUUID(),cardPayload,entr
       .every(value=>adapter.capabilities?.includes(value)))throw Error('Для отдельного входа по ЛТ обнови VPS');
     request.separateLt=true;
   }
-  if(request.executionPolicy==='hybrid-market-limit-v1' && Object.keys(captured.accountChunkPercents || {}).length) {
+  const chunkPercents=request.primaryRiskRequest?.singleOrder===true
+    ? {...captured.accountChunkPercents,[captured.account]:100} : captured.accountChunkPercents;
+  if(request.executionPolicy==='hybrid-market-limit-v1' && Object.keys(chunkPercents || {}).length) {
     if(request.accountExecution!=='independent-v5' || !adapter.capabilities?.includes(admission.ACCOUNT_CHUNK_CAPABILITY)
       || !adapter.capabilities?.includes(admission.CAPABILITY))throw Error('Обнови VPS для индивидуального размера частей');
-    request.accountChunkPercents=accountChunkPercents(captured.accountChunkPercents);
+    request.accountChunkPercents=accountChunkPercents(chunkPercents);
     const cap=Number(plan.maxLot ?? 0);
     if(!Number.isFinite(cap) || cap<0)throw Error('Неверный лимит размера рыночной части');
     if(cap)request.accountChunkMaxLot=cap;
@@ -248,6 +250,8 @@ function verifyPrimarySizing(entry,request) {
     || request.entryRiskLimitUsd && sizing.riskUsd>request.entryRiskLimitUsd+1e-8
     || orderCap!=null && (!Number.isFinite(sizing.perOrderQuantityLimit) || sizing.perOrderQuantityLimit<expected.minQty
       || sizing.perOrderQuantityLimit>Math.min(orderCap,expected.maxQty) || sizing.chunkVolume>sizing.perOrderQuantityLimit)
+    || expected.singleOrder===true && (sizing.singleOrder!==true || sizing.chunkVolume!==sizing.volume
+      || sizing.volume>expected.maxQty || expected.maxLot>0 && sizing.volume>expected.maxLot)
     || expected.quantityLimit!=null && sizing.volume>expected.quantityLimit)
     throw Error('VPS не подтвердил расчёт риска основного счёта');
 }

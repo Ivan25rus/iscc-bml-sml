@@ -29,3 +29,18 @@ test('explicit deletion survives a loading inventory and uses durable owned MT5 
   await sync.tick();assert.deepEqual(calls,[{id:row.id,revision:row.revision+1,action:'delete'}]);
   assert.equal(sync.records.get('old').phase,'removed');
 });
+
+test('an outgoing addition wakes the matching layout without trusting a pending save',()=>{
+  const symbol='CAPITALCOM:NAS100',wakes=[];
+  const sync=new CandleLevelSync({
+    getConfig:()=>({mappings:[{enabled:true,sourceSymbol:symbol,mt5Symbol:'USTEC',sourceLayout:'working'}]}),
+    onNeedBars:scope=>wakes.push(scope)
+  });
+  const source={symbol,serverUpdateTime:10,state:{type:'LineToolHorzRay',
+    points:[{time_t:1793803440,price:28691.7,interval:'1'}],state:{}}};
+  assert.equal(sync.acceptSource('new',source,{local:true,requestScope:'working'}),false);
+  assert.deepEqual(wakes,['working']);
+  assert.equal(sync.records.size,0);
+  assert.equal(sync.acceptSource('new',source,{local:true,requestScope:'different'}),false);
+  assert.deepEqual(wakes,['working',undefined]);
+});

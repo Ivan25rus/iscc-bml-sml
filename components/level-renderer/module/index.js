@@ -57,6 +57,7 @@ function attach({ servicesApi, root, getEnabled = () => true, settings, ipcMain,
     acceptInventory: (inventory, readStartedAt) => sync.reconcileInventory(inventory, readStartedAt),
     acceptOpenCharts:(scopes,at)=>sync.acceptOpenCharts(scopes,at),
     sourceLayouts: () => sourceLayouts(config),
+    recoveryLayout: () => config.recoveryLayout || '',
     sources: () => Object.keys(sourceMap(config)), anchors: () => sync.requiredBars(),
     onError: error => { sync.lastError = 'Чтение разметки TradingView: ' + error.message; onStatus(sync.status()); } });
   settings.onApply('candle-renderer', ({ config: next }) => {

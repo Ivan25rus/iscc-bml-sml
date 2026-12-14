@@ -97,13 +97,14 @@ test('native primary risk arms without a balance HTTP read and keeps the capture
 
 test('gold captures the broker specification and explicit Max lot on any account',async()=>{
   const capabilities=['atomic-entry-admission-v1','entry-primary-balance-risk-v1',
-    'independent-account-engines-v5','entry-initial-sizing-only-v1','entry-gold-primary-per-order-v1','entry-gold-v1'];
+    'independent-account-engines-v5','entry-initial-sizing-only-v1','entry-gold-primary-per-order-v1','entry-gold-v1',
+    'entry-gold-primary-single-order-v1','entry-account-chunk-percent-v1'];
   const cases=[...['900000003','900000005','900000004','900000001'].map(account=>({account,symbol:'XAUUSD',quantityLimit:100})),
     {account:'900000003',symbol:'XAUUSD',quantityLimit:0,expectedTotal:0},
     {account:'900000003',symbol:'USTEC',quantityLimit:100,expectedTotal:100},
     {account:'900000003',symbol:'SPX500',quantityLimit:100,expectedTotal:100}];
   for (const {account,symbol,quantityLimit,expectedTotal} of cases) {
-    const adapter={config:{account,primaryRiskByAccount:{[account]:{mode:'balance',percent:.25}}},
+    const adapter={config:{account,singleGoldOrder:account==='900000003',primaryRiskByAccount:{[account]:{mode:'balance',percent:.25}}},
       capabilities,brokerSymbol:s=>s,request:()=>assert.fail('separate balance HTTP request'),
       armChunkEntry:async plan=>({status:'ok',request:buildEntryRequest(adapter,plan)})};
     const maxQty={XAUUSD:1000,USTEC:100,SPX500:200}[symbol];
@@ -121,6 +122,10 @@ test('gold captures the broker specification and explicit Max lot on any account
     assert.equal(request.perOrderQuantityLimit,undefined);
     assert.equal(request.quantityLimit,expectedTotal);
     assert.equal(result.request.requiredCapabilities.includes('entry-gold-primary-per-order-v1'),false);
+    const single=account==='900000003' && symbol==='XAUUSD' && quantityLimit>0;
+    assert.equal(request.singleOrder,single ? true : undefined);
+    assert.equal(result.request.requiredCapabilities.includes('entry-gold-primary-single-order-v1'),single);
+    if(single)assert.equal(result.request.accountChunkPercents[account],100);
   }
 });
 

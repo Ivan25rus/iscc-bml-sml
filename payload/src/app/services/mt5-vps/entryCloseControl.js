@@ -1,5 +1,20 @@
 const {accountIds}=require('./entryControlState');
 
+function liveEntryCloseConfirmation(entry) {
+  const accounts=accountIds(entry);
+  if(entry?.accountExecution!=='independent-v5' || !accounts)return null;
+  const lines=[];
+  let confirmed=0;
+  for(const account of accounts) {
+    const row=entry.accounts[account],closed=row.positionsClosed===true && !row.closurePending;
+    if(closed)confirmed++;
+    lines.push(`${account} · ${closed ? row.filledVolume>0 ? 'закрыто' : 'позиции не было' : 'сверяется'}`);
+  }
+  if(!confirmed)return null;
+  return {caption:`Подтверждено ${confirmed} из ${accounts.length}`,
+    detail:'Ожидаем итоговое подтверждение команды закрытия от VPS.', accounts:lines.join('\n')};
+}
+
 function pendingEntryCloseConfirmation(entry,result) {
   const accounts=accountIds(entry),outcomes=result?.accountResults;
   if(result?.status!=='unknown' || result.entryId!==entry?.id || !result.id
@@ -60,4 +75,4 @@ class EntryCloseControl {
         || entry.lifecycleDeferred===true || !!entry._readError || entry.phase==='unknown'};
   }
 }
-module.exports={EntryCloseControl,pendingEntryCloseConfirmation};
+module.exports={EntryCloseControl,liveEntryCloseConfirmation,pendingEntryCloseConfirmation};

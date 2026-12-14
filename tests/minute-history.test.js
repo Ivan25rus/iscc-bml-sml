@@ -28,3 +28,14 @@ test('Missing protocol and empty history never become a successful price-line su
   assert.match(cache.get('USTEC',{enabled:false}).error,/недоступны/);assert.equal(calls,0);
   cache.get('USTEC');await settled();assert.equal(cache.get('USTEC').data,null);assert.match(cache.get('USTEC').error,/не вернул/);
 });
+test('Switching direction on one symbol cannot reuse the other side’s pending or cached bars',async()=>{
+  const finish={};
+  const cache=createMinuteHistory({load:(_symbol,basis)=>new Promise(resolve=>{finish[basis]=resolve;})});
+  cache.get('USTEC');cache.get('USTEC',{basis:'ask'});await settled();
+  finish.bid({status:'ok',data:{...data,basis:'bid'}});await settled();
+  assert.equal(cache.get('USTEC',{basis:'ask'}).data,null);
+  const ask={...data,basis:'ask'};
+  finish.ask({status:'ok',data:ask});await settled();
+  assert.equal(cache.get('USTEC',{basis:'ask'}).data,ask);
+  assert.equal(cache.get('USTEC').data.basis,'bid');
+});

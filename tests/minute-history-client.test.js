@@ -15,7 +15,7 @@ test('Native minute history keeps identity/OHLC/time checks and grants a longer 
   }
 });
 test('A failed optional chart read uses a separate bounded channel and cannot declare a healthy trade connection lost',async t=>{
-  const https=require('https'),a=new MT5VPSAdapter({...config,enabled:true,endpoint:'https://127.0.0.1:19443',token:'fixture',caFile:__filename});
+  const https=require('https'),a=new MT5VPSAdapter({...config,enabled:true,endpoint:'https://127.0.0.1:19443',token:'validation-only',caFile:__filename});
   t.after(()=>a.close());let options;
   t.mock.method(https,'request',(_url,selected)=>{
     options=selected;const request=new EventEmitter();request.end=()=>process.nextTick(()=>request.emit('error',Error('history unavailable')));
@@ -26,4 +26,28 @@ test('A failed optional chart read uses a separate bounded channel and cannot de
   assert.equal(a.lastStatus,status);assert.equal(options.agent,a.agents.chartHistory);assert.equal(options.agent.maxSockets,1);
   assert.notEqual(options.agent,a.agents.commands);assert.notEqual(options.agent,a.agents.execution);
   await assert.rejects(a.request('/place',{symbol:'USTEC'},{readTimeoutMs:7500}),/read-only/);
+});
+test('Ask and Bid reads for the same symbol remain separate; Ask requires native support and a native tick time',async t=>{
+  const adapter=new MT5VPSAdapter(config);t.after(()=>adapter.close());
+  adapter.capabilities=['minute-chart-bars-v1'];
+  const routes=[];
+  adapter.request=async route=>{
+    routes.push(route);
+    const value=history();
+    if(route.includes('basis=ask')){
+      value.basis='ask';
+      value.lastTickAt=value.bars[0][0]*1000+5;
+    }
+    return value;
+  };
+  await assert.rejects(adapter.minuteBars('USTEC','ask'),/обновления/);
+  assert.deepEqual(routes,[]);
+  adapter.capabilities.push('minute-chart-ask-v1');
+  const replies=await Promise.all([adapter.minuteBars('USTEC'),adapter.minuteBars('USTEC','ask'),adapter.minuteBars('USTEC','ask')]);
+  assert.deepEqual(replies.map(value=>value.basis),['bid','ask','ask']);
+  assert.deepEqual(routes,['/minute-bars?symbol=USTEC&limit=30','/minute-bars?symbol=USTEC&limit=30&basis=ask']);
+  for(const sample of [history(),{...history(),basis:'ask',lastTickAt:1}]){
+    adapter.minuteBarsCache.clear();adapter.request=async()=>sample;
+    await assert.rejects(adapter.minuteBars('USTEC','ask'),/Некорректн/);
+  }
 });
